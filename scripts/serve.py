@@ -85,7 +85,7 @@ SIGTERM and Ctrl-C end the server when the engine has done the token that it is 
 the part of a text (up to 3,072 tokens): a service needs time for its end (systemd:
 TimeoutStopSec=300). The engine itself does not hear them, and ends after that. When
 the engine ends by itself the server does too, with status 1, or 3 when the NPU failed
-or the GPU's driver did not answer, while the server is being ended too: look at the
+or its driver or the GPU's did not answer, while the server is being ended too: look at the
 kernel's log before a new start (RestartPreventExitStatus=3).
 The template is rendered as text, so special-token strings inside messages
 become those tokens (as with the Jinja templates of other servers; Qwen4's
@@ -151,7 +151,7 @@ STOPS = {0: "stop", 1: "length", 2: "length", 3: "length", 4: "length"}    # (3,
 STOPPED, CUT = 3, 4             # of them: by the server (stop), and that while a long prompt was read, which ended there
 SAVED = 5                       # after a request with SAVE
 NOT_THERE, NOT_WRITTEN, TOO_BIG = 4, 6, 7       # of the errors, those that such a request can have
-EXIT_HW = 3                     # the engine's status when the NPU failed or the GPU's driver did not answer (constants.s)
+EXIT_HW = 3                     # the engine's status when the NPU failed or a driver did not answer (constants.s)
 NO_ROOM = 8                     # and one beside answers under way
 FIT, UNFIT = (1, 2), 3          # what became of the file of a request, "file" of the end: the prompt began with it, or memory
                                 # had as much; it was not fit to be used
@@ -215,7 +215,11 @@ def drivers_said(since):
 
 
 class EngineGone(Exception):
-    """The engine is no more, or takes no more requests (Engine.leave)."""
+    """The engine is no more, or takes no more requests (Engine.leave). engine: which, when it has closed its output."""
+    engine = None
+
+
+GONE_S = 30                     # an engine that has closed its output is gone after so long
 
 
 def lost(engine, why):
@@ -223,9 +227,7 @@ def lost(engine, why):
     with the engine's own EXIT_HW, after which that should not be done. Not when it is just being ended (Engine.leave):
     main() sees to that, nor when the engine is left as it is (Engine.lose)."""
     if not engine.leaving and not engine.stuck:
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            engine.p.wait(30)                   # (its memory goes back meanwhile)
-        hw = engine.p.returncode == EXIT_HW
+        hw = engine.failed(GONE_S)              # (its memory goes back meanwhile)
         sys.stderr.write("engine gone: %s%s\n" % (why, ", after a failure of the NPU or the GPU" if hw else ""))
         os._exit(EXIT_HW if hw else 1)
 
@@ -338,6 +340,7 @@ class Engine:
         self.used = 0                                           # they all: in tokens (aarch64/talks.s)
         self.lock = threading.Lock()
         self.leaving = False            # leave() has been called
+        self.shut = None                # when its output ended
         self.stuck = False              # the engine does not stop, and may not be killed: lose()
         self.began = time.monotonic()
         self.drivers = bool(self.npu) or any(a.startswith("--gpu") for a in argv)
@@ -360,7 +363,10 @@ class Engine:
     def read(self, n):
         b = self.p.stdout.read(n)
         if len(b) != n:
-            raise EngineGone("the engine closed its output")
+            self.shut = time.monotonic()
+            e = EngineGone("the engine closed its output")
+            e.engine = self
+            raise e
         return b
 
     def run(self, text, max_tokens, flags=0, draw=b"", client=None, go=None, path=None, yields=False, most=0):
@@ -751,7 +757,16 @@ class Engine:
             time.sleep(0.5)
         with self.lock, contextlib.suppress(OSError):
             self.p.stdin.close()
-        self.p.wait()
+        while self.p.poll() is None and not (self.shut and time.monotonic() - self.shut > GONE_S):
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.p.wait(1)
+
+    def failed(self, wait=0):
+        """Whether the NPU or the GPU was why it ended (after at most so many seconds): it says so, or its output is closed
+        and the process still there: a call of a driver holds one of its threads (npu.s: hw_end)."""
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            self.p.wait(wait)
+        return self.p.returncode == EXIT_HW or self.p.returncode is None and bool(self.shut)
 
     def hurry(self, go):
         """LEFT_S begins when the engine is asked to stop and has said something (self.count held)."""
@@ -1731,10 +1746,15 @@ class Listener(ThreadingHTTPServer):
     in the middle of one its thread would be there and its socket gone, or neither."""
     daemon_threads = True
     asked = False
+    since = None                    # when it was seen here that the engine is gone
 
     def service_actions(self):
         if self.asked:
             raise KeyboardInterrupt
+        if self.engine.gone and not self.engine.stuck:      # with nobody's request: whoever has one is told first
+            self.since = self.since or time.monotonic()
+            if time.monotonic() - self.since > 3:
+                lost(self.engine, self.engine.gone)
 
 
 def main():
@@ -1822,7 +1842,8 @@ def main():
     try:
         engine = Engine(argv, cpus)
     except EngineGone as e:
-        sys.exit("serve.py: %s" % e)
+        sys.stderr.write("serve.py: %s\n" % e)
+        sys.exit(EXIT_HW if e.engine and e.engine.failed(GONE_S) else 1)
     engine.cool_to, engine.cool_beside, engine.together = cfg.cool, cfg.cool_beside, cfg.together
     if cfg.together > 1 and cfg.family != "qwen4":
         engine.p.stdin.close()
@@ -1866,9 +1887,9 @@ def main():
             if t is not threading.main_thread():
                 with contextlib.suppress(RuntimeError):     # (one that another thread is just starting)
                     t.join(max(t0 + 2 - time.monotonic(), 0))
-        if engine.p.returncode == EXIT_HW:          # (lost() leaves it to this)
-            sys.stderr.write("the engine ended after a failure of the NPU or the GPU\n")
-            sys.exit(EXIT_HW)
+    if engine.failed():                             # (lost() leaves it to this)
+        sys.stderr.write("the engine ended after a failure of the NPU or the GPU\n")
+        sys.exit(EXIT_HW)
 
 
 if __name__ == "__main__":

@@ -862,11 +862,19 @@ gn_look:
 7:      cbz     x12, 9f
         str     x10, [x9, #8]
 9:      ret
-8:      mrs     x9, cntfrq_el0                  // late: has the device told of an
-        mov     x10, #GN_LIMIT_S                // error?
-        mul     x9, x9, x10
-        cmp     x15, x9
-        b.hs    gd_hang
+8:      ADR_L   x9, gn_late                     // late (x14: which): GN_LIMIT_S from the
+        ldp     x10, x11, [x9]                  // first look on that finds it so, without the
+        ldr     x12, [x9, #16]                  // time in which the process was stopped
+        mrs     x13, cntfrq_el0                 // (and has the device told of an error?)
+        cmp     x10, x14
+        b.eq    81f
+        str     x14, [x9]
+        SPIN_FROM x12, x11, x13, GN_LIMIT_S
+        b       82f
+81:     lsr     x13, x13, #2
+        SPIN_LEFT x12, x11, x13, x15
+        b.ls    gd_hang
+82:     stp     x11, x12, [x9, #8]
         b       gpu_drain
 
 // void gn_wait(uint64 job x0): until the job is done, 0: until the pass's turn comes:
@@ -1109,6 +1117,9 @@ gn_opt: .quad   0                               // 1: DeltaNet's steps on the GP
                                                 // --gpu-ahead acts
 gn_cur: .quad   -1                              // the newest state, -1: the slots have it
         .bss
+        .balign 8
+gn_late: .skip  24                              // gn_look: the late job's GNJ_END, the
+                                                // clock at the last look, what is left
         .balign 64
 gn_jobs: .skip  GNJ_SZ * GN_RING
 gn_njob: .skip  8                               // the jobs so far; those done; the

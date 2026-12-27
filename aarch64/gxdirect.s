@@ -1081,31 +1081,32 @@ gd_kick:
 
 // gd_hang: that thread has not come back in GD_LIMIT_S: a message and the end
 gd_hang:
-        GD_SAY  gdm_hang
-        mov     x0, #EXIT_HW
-        b       sys_exit_group
+        ADR_L   x0, gdm_hang
+        b       hw_end                          // (npu.s)
 
 // void gd_await(const uint32 *a x0): asleep until *a is not 0; the GPU's thread
 // sets and wakes it. That thread waits GD_WAIT_NS for a batch at most, so after
 // GD_LIMIT_S a call of the driver does not return, and what it runs may still
-// write to our memory: a message and the end of the process.
+// write to our memory: a message and the end of the process. Seconds that the
+// process ran are counted, not the clock's (npu.s: nap_second).
 gd_await:
         stp     x29, x30, [sp, #-32]!
         mov     x9, #GD_LIMIT_S
-        stp     x9, xzr, [sp, #16]      // timespec
+        str     x9, [sp, #16]
         mov     x11, x0
 1:      ldar    w9, [x11]
         cbnz    w9, 2f
         mov     x0, x11
-        mov     x1, #FUTEX_WAIT_PRIVATE
         mov     w2, #0
-        add     x3, sp, #16
-        mov     x8, #SYS_futex
-        svc     #0
-        cmn     x0, #110                // ETIMEDOUT
-        b.ne    1b
+        bl      nap_second
+        cbz     x0, 1b
         ldar    w9, [x11]
-        cbz     w9, gd_hang
+        cbnz    w9, 2f
+        ldr     x9, [sp, #16]
+        subs    x9, x9, #1
+        str     x9, [sp, #16]
+        b.ne    1b
+        b       gd_hang
 2:      ldp     x29, x30, [sp], #32
         ret
 
@@ -2239,12 +2240,22 @@ gd_submit:
 gx_lock:
         ADR_L   x9, gx_lk
         mov     w10, #1
-1:      swpa    w10, w10, [x9]
-        cbz     w10, 2f
-        yield
+        swpa    w10, w10, [x9]
+        cbnz    w10, 1f
+        ret
+1:      stp     x11, x12, [sp, #-32]!           // who has it may be in a call of the
+        stp     x13, x14, [sp, #16]             // driver that does not return
+        SPIN_FROM x11, x12, x13, GD_LIMIT_S
+2:      yield
         mov     w10, #1
-        b       1b
-2:      ret
+        swpa    w10, w10, [x9]
+        cbz     w10, 3f
+        SPIN_LEFT x11, x12, x13, x14
+        b.hi    2b
+        b       gd_hang
+3:      ldp     x13, x14, [sp, #16]
+        ldp     x11, x12, [sp], #32
+        ret
 gx_unlock:
         ADR_L   x9, gx_lk
         stlr    wzr, [x9]

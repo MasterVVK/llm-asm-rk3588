@@ -418,11 +418,17 @@ fl_sched:
         ADR_L   x9, gn_njob
         ldp     x9, x10, [x9]
         ccmp    x9, x10, #0, ne
-        csel    x3, x3, xzr, ne
         ADR_L   x0, npu_hdone
-        mov     x1, #FUTEX_WAIT_PRIVATE
         mov     w2, w20
+        b.eq    42f
+        mov     x1, #FUTEX_WAIT_PRIVATE
         SYSCALL SYS_futex
+        b       2b
+42:     bl      nap_second                      // as npu_mm_wait
+        cbz     x0, 2b
+        ADR_L   x0, npu_hdone
+        ldar    w0, [x0]
+        bl      npu_late
         b       2b
 5:
 .Lfl_own:

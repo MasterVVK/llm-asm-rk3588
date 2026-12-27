@@ -1154,11 +1154,15 @@ nx_job:
         ret
 
 // void nx_work(uint64 i x0, uint64 variant x1): a thread's part of nx_run: the
-// items of the steps and the groups of the other experts until all are done
+// items of the steps and the groups of the other experts until all are done. Who
+// finds nothing to do while a job of the NPU's runs sees to it that this one ends
+// (NPU_LIMIT_S, as npu_late; SPIN_LEFT)
 nx_work:
-        stp     x29, x30, [sp, #-48]!
+        stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
-        str     x21, [sp, #32]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     x22, #0                         // 0: not waiting; x23, w24
         mov     x19, x1
         ADR_L   x9, tp_n_side                   // an A76 beside side threads
         ldr     x9, [x9]                        // leaves the preparations to
@@ -1214,17 +1218,37 @@ nx_work:
         blr     x10
         mov     x0, x21
         bl      nx_done
+        mov     x22, #0
         b       1b
-6:      mov     x9, #32                         // nothing now
+6:      ADR_L   x9, npu_hgen                    // nothing now
+        ldr     w9, [x9]
+        ADR_L   x10, npu_hdone
+        ldar    w10, [x10]
+        cmp     w9, w10
+        b.eq    63f                             // (no job runs)
+        cbz     x22, 62f
+        cmp     w10, w24
+        b.ne    62f                             // (another one than before)
+        mrs     x9, cntfrq_el0
+        lsr     x9, x9, #2
+        SPIN_LEFT x22, x23, x9, x10
+        b.ls    npu_hang
+        b       64f
+62:     mov     w24, w10
+        SPIN_FROM x22, x23, x9, NPU_LIMIT_S
+        b       64f
+63:     mov     x22, #0
+64:     mov     x9, #32
 61:     yield
         subs    x9, x9, #1
         b.ne    61b
         b       1b
 7:      mov     x20, #0
         b       2b
-9:      ldr     x21, [sp, #32]
+9:      ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #48
+        ldp     x29, x30, [sp], #64
         ret
 
         .section .rodata

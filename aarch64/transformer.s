@@ -3074,11 +3074,8 @@ transformer_forward_batch:
         ldp     x29, x30, [sp], #FB_SZ
         ret
 .Lfb_npu_err:
-        mov     x0, #2
-        ADR_L   x1, msg_npu_err
-        bl      write_cstr
-        mov     x0, #EXIT_HW
-        b       sys_exit_group
+        ADR_L   x0, msg_npu_err
+        b       hw_end
 
 // void moe_prefill(const uint32 *toks x0, uint64 n x1, int compute_logits x2,
 //                  uint64 pass x3)

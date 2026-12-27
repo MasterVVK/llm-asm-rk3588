@@ -376,6 +376,7 @@
         .global npa_pass, npa_half, npa_use, npa_head, npa_qk_submit, npa_pv_submit
         .global npa_smax, npa_out, npa_act, npa_wr, npa_head_rows
         .global npu_mem_cap, npu_mem_avail, npu_mem0, npu_nrt, npu_ple
+        .global npu_late, npu_hang, nap_second, hw_end
         .global npu_nxb, npu_xj_new, npu_xj_add, npu_xj_go, npu_hgen, npu_hdone, npu_hres
         .ifdef NPU_PROF
         .global npu_prof_print, npu_prof_mark
@@ -3833,9 +3834,10 @@ npu_mm_wait:
         cmp     w2, w19
         b.eq    2f
         mov     x0, x20
-        mov     x1, #FUTEX_WAIT_PRIVATE
-        mov     x3, #0
-        SYSCALL SYS_futex               // returns at once if it changed
+        bl      nap_second              // returns at once if it changed (w2)
+        cbz     x0, 1b
+        ldar    w0, [x20]
+        bl      npu_late
         b       1b
 2:
         .ifdef NPU_PROF
@@ -3852,6 +3854,62 @@ npu_mm_wait:
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #32
         ret
+
+// uint64 nap_second(const uint32 *a x0, uint32 v x2): asleep as long as *a is v, a
+// second at most -> 1: a whole one, 0: woken, or it does not count: the process was
+// stopped meanwhile (SIGSTOP, for a hot board to cool down). The clock went on then,
+// and the device too, but the thread that is to tell of its job did not run. So who
+// waits for a driver counts such seconds, not the clock's. Leaf; x1, x3, x8-x10, x12
+// change.
+nap_second:
+        mrs     x12, cntvct_el0
+        mov     x1, #FUTEX_WAIT_PRIVATE
+        ADR_L   x3, tm_second
+        SYSCALL SYS_futex
+        mrs     x9, cntvct_el0
+        sub     x9, x9, x12
+        mrs     x10, cntfrq_el0
+        add     x10, x10, x10, lsr #2
+        cmp     x9, x10
+        cset    x10, ls
+        cmn     x0, #110                // ETIMEDOUT
+        csel    x0, x10, xzr, eq
+        ret
+
+        .balign 8
+tm_second:
+        .quad   1, 0                    // timespec
+
+// void npu_late(uint32 done x0): whoever waits for the NPU has slept a second
+// more (nap_second), and npu_hdone is x0. After NPU_LIMIT_S of them without another
+// job done the driver's call does not return, and its job may still write to our
+// memory: a message and the end. x9-x11 change.
+npu_late:
+        ADR_L   x9, npu_slept
+        ldp     w10, w11, [x9]
+        cmp     w10, w0
+        csel    w11, w11, wzr, eq
+        add     w11, w11, #1
+        stp     w0, w11, [x9]
+        cmp     w11, #NPU_LIMIT_S
+        b.hs    1f
+        ret
+1:
+npu_hang:
+        ADR_L   x0, npm_hang
+// hw_end(const char *x0): the message and the end of the process, EXIT_HW, from any
+// thread. The output is closed first: a thread that the driver holds keeps the
+// process and its files, and serve.py would wait for the end of the output for ever
+// (and the message can wait for whoever reads it).
+hw_end:
+        mov     x19, x0
+        mov     x0, #1
+        SYSCALL SYS_close
+        mov     x0, #2
+        mov     x1, x19
+        bl      write_cstr
+        mov     x0, #EXIT_HW
+        b       sys_exit_group
 
 // void npu_mm_post(uint64 slot x0): the outputs of the slot's last job
 // dropped from the caches (npu_cm) before the items read them
@@ -5225,6 +5283,9 @@ npu_prof_print:
         .endif
 
         .section .rodata
+npm_hang:
+        .ascii "[asm-llm] npu    : the NPU's driver does not answer: "
+        .asciz "the engine ends\n"
         .ifdef NPU_PROF
 msg_prof:     .asciz "[npu prof] matmul "
 msg_prof_sep: .asciz " "
@@ -5460,6 +5521,7 @@ npu_hok:   .skip 8                      // the helper thread runs
         .balign 64
 npu_hreq:  .skip 64                     // generation kicked (futex word of the helper)
 npu_hdone: .skip 64                     // generation done (futex word of the main thread)
+npu_slept: .skip 64                     // npu_late: npu_hdone then, and the seconds
 npu_cmj:   .skip 24                     // npu_cm: start, end, op
 npu_cv:    .skip 72                     // npu_conv_mm's record, its first group (npu_conv_rec)
 npu_nrt:   .skip 8                      // the router's rows in matmul 2 (0: none)

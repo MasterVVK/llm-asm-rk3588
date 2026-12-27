@@ -5,7 +5,7 @@
 
         .arch   armv8.2-a+dotprod+fp16
 
-// The process's status when the NPU failed or the GPU's driver does not answer
+// The process's status when the NPU failed, or its driver or the GPU's does not answer
 // (serve.py: EXIT_HW). 1: other errors, 2: the command line.
         .equ EXIT_HW,           3
 
@@ -186,6 +186,9 @@
         .equ MO_AREAS,          9               // threads that run groups at most (moe.s):
                                                 // eight and the GPU's (gxdirect.s)
         .equ WV_BAD, 48                 // groups of a part under way on the GPU at most (wave.s)
+        .ifndef NPU_LIMIT_S
+        .equ NPU_LIMIT_S,       40              // s that a job of the NPU's may take (npu.s): its
+        .endif                                  // driver gives one up after 24 at most
         .ifndef GD_LIMIT_S
         .equ GD_LIMIT_S,        10              // s that the GPU's thread may take for what
         .endif                                  // it has (gxdirect.s, early.s)
@@ -622,6 +625,26 @@
         ldp     x2, x3, [sp, #16]
         ldp     x0, x1, [sp], #32
         .endif
+        .endm
+
+// SPIN_FROM left, last, frq, S; SPIN_LEFT left, last, frq, tmp: a loop that looks at
+// a word for S seconds at most: left > 0 (b.hi) as long as it may go on. A step of the
+// clock of more than a quarter of a second does not count: the process was stopped
+// then (SIGSTOP) or this thread did not run, and who sets the word may not have either.
+        .macro SPIN_FROM left, last, frq, s
+        mrs     \frq, cntfrq_el0
+        mov     \last, #\s
+        mul     \left, \frq, \last
+        lsr     \frq, \frq, #2
+        mrs     \last, cntvct_el0
+        .endm
+        .macro SPIN_LEFT left, last, frq, tmp
+        mrs     \tmp, cntvct_el0
+        sub     \last, \tmp, \last
+        cmp     \last, \frq
+        csel    \last, \last, xzr, ls
+        subs    \left, \left, \last
+        mov     \last, \tmp
         .endm
 
 // raw syscall: number in x8

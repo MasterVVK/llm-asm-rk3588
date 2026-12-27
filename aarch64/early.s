@@ -435,23 +435,19 @@ me_counts:
 9:      ret
 
 // void me_wait(void): the GPU's groups of the layer are done; not after
-// GD_LIMIT_S: a call of its driver does not return (gxdirect.s: gd_await). Leaf.
+// GD_LIMIT_S (SPIN_LEFT): a call of its driver does not return (gxdirect.s: gd_await).
+// Leaf.
 me_wait:
         ADR_L   x9, me_st
         ldr     x10, [x9, #ME_LAYER]
         cbz     x10, 9f
-        mrs     x12, cntfrq_el0
-        mov     x13, #GD_LIMIT_S
-        mul     x12, x12, x13
-        mrs     x13, cntvct_el0
-        add     x12, x12, x13
+        SPIN_FROM x12, x13, x14, GD_LIMIT_S
         ADR_L   x10, me_run
 1:      ldar    w11, [x10]
         cbz     w11, 2f
         yield
-        mrs     x13, cntvct_el0
-        cmp     x13, x12
-        b.lo    1b
+        SPIN_LEFT x12, x13, x14, x11
+        b.hi    1b
         b       gd_hang
 2:      str     xzr, [x9, #ME_LAYER]
 9:      ret

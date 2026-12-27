@@ -340,18 +340,13 @@ wv_in:
         ldr     x1, [x1]
         ADR_L   x0, wv_item
         bl      tp_for
-        mrs     x22, cntvct_el0                 // (their own work does not count)
-        mrs     x21, cntfrq_el0
-        mov     x9, #GD_LIMIT_S
-        mul     x21, x21, x9
+        SPIN_FROM x21, x22, x11, GD_LIMIT_S     // (their own work does not count)
         add     x10, x19, #WP_LEFT
 4:      ldar    w9, [x10]
         cbz     w9, 5f
         yield
-        mrs     x9, cntvct_el0
-        sub     x9, x9, x22
-        cmp     x9, x21
-        b.lo    4b
+        SPIN_LEFT x21, x22, x11, x9
+        b.hi    4b
         b       gd_hang
 5:      mrs     x0, cntvct_el0
         sub     x0, x0, x20

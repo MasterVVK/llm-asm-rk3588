@@ -1527,7 +1527,15 @@ gpu_wait:
 .Lw_err:
         mov     x0, #-5                 // EIO
         b       .Lw_ret
-.Lw_timeout:
+.Lw_timeout:                            // the process may have been stopped after it
+        ldr     x9, [x19, #GS_EVT_CACHED]       // looked at the value: once more
+        cbz     x9, 1f
+        mov     x0, x22
+        mov     x1, #8
+        bl      gpu_cache_inval
+1:      ldr     x9, [x22]
+        sub     w10, w9, w20
+        tbz     w10, #31, .Lw_done
         mov     x0, #2
         ADR_L   x1, s_timeout
         bl      write_cstr

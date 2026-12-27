@@ -2259,11 +2259,8 @@ q35_prefill:
         MPROF   12
         b       .Lqp_npu_sh
 .Lqp_npu_err:
-        mov     x0, #2
-        ADR_L   x1, msg_npu_err
-        bl      write_cstr
-        mov     x0, #EXIT_HW
-        b       sys_exit_group
+        ADR_L   x0, msg_npu_err
+        b       hw_end
 
 // jn_first(uint64 layer x0) -> x0, x1; jn_next(uint64 layer x0) -> x0, x1, x2:
 // a pass whose jn_on rows are of jn_na answers, each one's next token, then its
