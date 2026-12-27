@@ -73,9 +73,19 @@ def main():
         if i % 3 == 2:
             req.update(temperature=0.8, seed=i)
         text, why, _ = ask(req, False)
+        if why not in ("stop", "length"):
+            bad += 1
+            say("alone %d WRONG: %s %r" % (i, why, text[:200]))
         asks.append((req, text, why))
         say("alone %d: %s, %d characters" % (i, why, len(text)))
     lock = threading.Lock()
+
+    def broken(a):                          # (a client's thread that ends by an exception)
+        nonlocal bad
+        with lock:
+            bad += 1
+            say("a client's end WRONG: %r" % a.exc_value)
+    threading.excepthook = broken
 
     def one(i, wait, stream, leave):
         nonlocal bad
@@ -110,6 +120,7 @@ def main():
     for t in run:
         t.start()
     time.sleep(3)
+    threading.excepthook = lambda a: None   # (these four may lose the server)
     p.send_signal(signal.SIGTERM)
     rc = p.wait(120)
     say("serve_together: %d wrong, up to %d beside others, the server's end %d" % (bad, most, rc))

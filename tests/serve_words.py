@@ -130,8 +130,10 @@ def pieces():
         begun = threading.Event()
 
         def run():
-            a, why = post(dict(req, user="the other"), 0, (after, begun))
-            begun.set()
+            try:
+                a, why = post(dict(req, user="the other"), 0, (after, begun))
+            finally:
+                begun.set()
             with lock:
                 done.append((req, a, why, word, None))
         t = threading.Thread(target=run)
@@ -162,7 +164,15 @@ def pieces():
     print("%6.1f the set pieces are over: %s" % (time.time() - START, count), flush=True)
 
 
+def broken(a):
+    """A visitor's thread that ends by an exception is an error, not a visitor fewer."""
+    with lock:
+        count["errors"] += 1
+    print("WRONG a visitor's end: %r" % a.exc_value, flush=True)
+
+
 def main():
+    threading.excepthook = broken
     p = start(False)
     pieces()
     everybody = [threading.Thread(target=visitor, args=(i,)) for i in range(env("VISITORS", 6))]
@@ -173,7 +183,7 @@ def main():
     p.send_signal(signal.SIGTERM)
     ended = p.wait(900)
     print("%6.1f %d answers, %s; the server's end %d" % (time.time() - START, len(done), count, ended), flush=True)
-    bad, own = count["errors"] + (ended != 0), re.compile(r"\b(?:%s)\d+x\d+\b" % "|".join(WORDS))
+    bad, own = count["errors"] + (ended != 0) + (not done), re.compile(r"\b(?:%s)\d+x\d+\b" % "|".join(WORDS))
     for req, a, why, word, _ in done if ECHO else ():
         if set(own.findall(a)) != {word}:
             bad += 1
@@ -191,7 +201,7 @@ def main():
             bad += 1
             print("WRONG %s, alone %r, among others %r%s" % (word, one, (a, why), " (a chat that went on)" if first else ""), flush=True)
     p.send_signal(signal.SIGTERM)
-    p.wait(900)
+    bad += p.wait(900) != 0
     print("%6.1f serve_words: %d wrong; %d of %d answers asked again alone; %d times in the other way" % (
         time.time() - START, bad, len(some), len(done), texts), flush=True)
     sys.exit(bad != 0)

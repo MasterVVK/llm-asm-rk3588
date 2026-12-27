@@ -86,9 +86,9 @@ def main():
     todo, live, over, bad, widest, kept, other, moved = list(range(runs)), {}, set(), 0, 0, 0, 0, 0
     ask, plain, asked, cut = None, None, False, set()
 
-    def check(i, out, stop, name):
+    def check(i, out, stop, name, stopped=False):
         ids, limit, draw, right, why = want[i][:5]
-        ok = out == right and stop == why if stop != 3 else out == right[:len(out)]
+        ok = stop == 3 and out == right[:len(out)] if stopped and stop == 3 else out == right and stop == why     # (3: only one that was told to stop)
         say(f"{name} {i}: {len(out)} tokens, stop {stop}" + ("" if ok else f" WRONG, alone {right} stop {why}, here {out}"))
         return not ok
 
@@ -113,13 +113,13 @@ def main():
                 if not asked and rnd.random() < env("MOVES", 100) / 1000: e.p.stdin.write(b"J"); e.p.stdin.flush(); asked = True
             if of and rnd.random() < env("STOPS", 10) / 1000: e.stop(of); cut.add(of)
         elif of:
-            i, out = live.pop(of); bad += check(i, out, x[0], "beside"); over.add(i); cut.discard(of)
+            i, out = live.pop(of); bad += check(i, out, x[0], "beside", of in cut); over.add(i); cut.discard(of)
             if x[7] >> 8 != of or x[1] != len(want[i][0]) or x[2] != len(out): bad += 1; say("WRONG end frame", of, x)
         else:
             bad += check(ask, plain, x[0], "between"); todo.append(ask); ask = plain = None  # (beside the others later)
     e.p.stdin.close(); rc = e.p.wait()
     say(f"serve_joint: {len(over)} answers beside others, up to {widest} at once, {kept} went on from a state kept, {other} started elsewhere than alone, {moved} came from an answer of the ordinary kind, {bad} wrong, rc {rc}")
-    return bad != 0 or rc != 0
+    return bad != 0 or rc != 0 or min(lanes, runs) > 1 and widest < 2
 
 
 if __name__ == "__main__":

@@ -171,8 +171,9 @@ check(a.why == b.why == "EngineGone", "both hear of it (%s, %s)" % (a.why, b.why
 
 e, a, b = two("6. B waits for the board to cool down when its client leaves")
 e.p.end(0, 75, 0)                       # (this B is over; another one waits)
-while b.next()[0] != "over":
+while (ev := b.next())[0] not in ("over", "nothing"):
     pass
+check(ev[0] == "over", "B is over")
 e.p.heard()
 e.cool_to, serve.hottest = 66, lambda: 80
 here, there = socket.socketpair()
