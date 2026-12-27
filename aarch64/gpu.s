@@ -73,7 +73,7 @@
         .global gpu_queue_init, gpu_cs_begin, gpu_cs_emit, gpu_cs_move32
         .global gpu_cs_move48, gpu_cs_move64, gpu_cs_wait_all, gpu_cs_tail
         .global gpu_cs_dump, gpu_submit, gpu_wait, gpu_close, gpu_cache_clean
-        .global gpu_sync_off
+        .global gpu_sync_off, gpu_drain, gpu_dead
         .global gpu_cache_inval, gpu_write_hex, gpu_kv, gpu_err, gpu_st
         .global gpu_import, gpu_import_mmap, gpu_import_map, gpu_import_unmap
         .global gpu_import_free, gpu_import_drop, gpu_alloc_limit, gpu_import_rw
@@ -1357,7 +1357,8 @@ gpu_cs_dump:
         ldp     x29, x30, [sp], #48
         ret
 
-// int64 gpu_submit(void) -> 0 or -errno: the staged instructions into the
+// int64 gpu_submit(void) -> 0 or -errno, x1 = 1: they are in the ring, also when the
+// kernel then refused the kick: the GPU may run them. The staged instructions into the
 // ring at CS_INSERT, NOP-padded to 64 bytes; CS_INSERT published after them,
 // the doorbell rung after it, then QUEUE_KICK (the kernel puts the group on a
 // CSG slot if it is not resident, and rings the doorbell if it is)
@@ -1411,24 +1412,31 @@ gpu_submit:
         mov     x1, x20
         ADR_L   x2, s_queue_kick
         bl      gpu_ioctl
+        mov     x1, #1
         tbnz    x0, #63, .Lsb_ret
+        mov     x0, #0
+        b       .Lsb_ret
 .Lsb_zero:
         mov     x0, #0
+        mov     x1, #0
         b       .Lsb_ret
 .Lsb_noq:
         ADR_L   x0, s_submit_noq
         mov     x1, #-19
         bl      gpu_err
+        mov     x1, #0
         b       .Lsb_ret
 .Lsb_big:
         ADR_L   x0, s_submit_big
         mov     x1, #-7                 // E2BIG
         bl      gpu_err
+        mov     x1, #0
         b       .Lsb_ret
 .Lsb_full:
         ADR_L   x0, s_submit_full
         mov     x1, #-16                // EBUSY
         bl      gpu_err
+        mov     x1, #0
 .Lsb_ret:
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #32
@@ -1464,6 +1472,9 @@ gpu_wait:
         sub     w10, w9, w20            // reached when value - seq >= 0 (s32)
         tbz     w10, #31, .Lw_done
         cbnz    x23, .Lw_err
+        ADR_L   x9, gpu_dead            // (told to another thread)
+        ldr     x9, [x9]
+        cbnz    x9, .Lw_err
         bl      sys_clock_ns
         subs    x9, x21, x0
         b.le    .Lw_timeout
@@ -1571,12 +1582,21 @@ gpu_wait:
 
 // uint64 gpu_drain(void) -> errors: read the notifications while the device
 // polls readable (16 reads at most) and print the errors among them. read()
-// never blocks: with nothing pending it returns an empty event.
+// never blocks: with nothing pending it returns an empty event. After an error of
+// the queue group gpu_dead is 1: the group runs nothing more. Any thread may call it,
+// also beside another one's gpu_submit.
 gpu_drain:
-        stp     x29, x30, [sp, #-64]!
+        stp     x29, x30, [sp, #-80]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
-        ADR_L   x19, gpu_st             // [sp, #48]: pollfd; timespec in gpu_ioc
+        ADR_L   x9, gpu_dlock           // (gpu_note)
+        mov     w10, #1
+0:      swpa    w10, w10, [x9]
+        cbz     w10, 10f
+        yield
+        mov     w10, #1
+        b       0b
+10:     ADR_L   x19, gpu_st             // [sp, #48]: pollfd; [sp, #64]: timespec
         mov     x20, #0
         mov     x21, #16
 1:      ldr     x0, [x19, #GS_FD]
@@ -1595,6 +1615,9 @@ gpu_drain:
         cmp     w9, #1
         b.ne    3f
         add     x20, x20, #1
+        ADR_L   x9, gpu_dead
+        mov     x10, #1
+        str     x10, [x9]
         bl      gpu_print_note
 3:      subs    x21, x21, #1
         b.eq    9f
@@ -1603,7 +1626,7 @@ gpu_drain:
         mov     w9, #POLLIN
         strh    w9, [sp, #52]
         strh    wzr, [sp, #54]
-        ADR_L   x2, gpu_ioc
+        add     x2, sp, #64
         stp     xzr, xzr, [x2]
         add     x0, sp, #48
         mov     x1, #1
@@ -1614,10 +1637,12 @@ gpu_drain:
         b.ne    9f
         ldrh    w9, [sp, #54]
         tbnz    w9, #0, 1b
-9:      mov     x0, x20
+9:      ADR_L   x9, gpu_dlock
+        stlr    wzr, [x9]
+        mov     x0, x20
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #64
+        ldp     x29, x30, [sp], #80
         ret
 
 // void gpu_print_note(void): the queue group error in gpu_note, on stderr:
@@ -1992,6 +2017,8 @@ gpu_st:         .skip GS_SIZE
 gpu_imp_sel:    .skip 8                 // the import slot of gpu_import*
         .balign 64
 gpu_ioc:        .skip 128               // ioctl arguments
+gpu_dead:       .skip 8                 // 1: the queue group had an error (gpu_drain)
+gpu_dlock:      .skip 8
 gpu_note:       .skip NOTE_SIZE         // a notification (or the DDK version)
 gpu_cs_buf:     .skip 8 * (CS_STAGE_MAX + 8)
 gpu_glb_groups: .skip 16 * GLB_MAX_GROUPS

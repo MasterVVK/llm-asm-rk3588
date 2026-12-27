@@ -37,7 +37,8 @@
         .equ FB_PTR,    56                      // its buf_bhn, buf_binj, q4_inv
         .equ FB_GL,     80                      // its globals: those of fl_tab
         .equ FB_GLSZ,   (QP_SZ + PP_SZ + 12 * 8)
-        .equ FB_SZ,     (FB_GL + FB_GLSZ)
+        .equ FB_GPU,    (FB_GL + FB_GLSZ)       // the GPU's job it waits for (gxdn.s), 0: none
+        .equ FB_SZ,     (FB_GPU + 8)
 
         .equ FS_FREE,   0                       // no pass has it
         .equ FS_JOB,    1                       // waits for its job
@@ -55,7 +56,7 @@
         .endm
 
         .text
-        .global fl_layer, fl_took, fl_next, fl_wait, fl_act, fl_hold, fl_most, fl_pol
+        .global fl_layer, fl_took, fl_next, fl_wait, fl_gwait, fl_act, fl_hold, fl_most, fl_pol
 
 // void fl_layer(void *frame x0, void *entry x1): q35_prefill before the first
 // pass of a layer, with the registers of its loop: its frame (QF_..) and where
@@ -313,6 +314,32 @@ fl_wait:
 9:      ldp     x29, x30, [sp], #16
         ret
 
+// void fl_gwait(uint64 job x0): a pass in flight put aside until a job of gxdn.s is
+// done (0: it has none) and its turn comes. It counts as a matmul's wait: every pass
+// of the layer comes here once
+fl_gwait:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, fl_cur
+        ldr     x9, [x9]
+        str     x0, [x9, #FB_GPU]
+        ADR_L   x10, npu_hdone                  // (none of the NPU's)
+        ldar    w10, [x10]
+        str     x10, [x9, #FB_GEN]
+        ldr     x10, [x9, #FB_STEP]
+        add     x10, x10, #1
+        str     x10, [x9, #FB_STEP]
+        .ifdef MOE_PROF
+        add     x9, x10, #47
+        MPROFR  x9
+        .endif
+        mov     x0, #FS_JOB
+        bl      fl_park
+        ADR_L   x9, fl_cur
+        ldr     x9, [x9]
+        str     xzr, [x9, #FB_GPU]
+        ldp     x29, x30, [sp], #16
+        ret
+
 // void fl_park(uint64 state x0): the pass under way put aside: its registers on
 // its stack, with FS_JOB its globals into its record; then fl_sched. It returns
 // when fl_sched takes the pass up again.
@@ -364,7 +391,8 @@ fl_sched:
         bl      fl_may                          // those in flight)
         cbz     x0, 3f
         bl      fl_new
-3:      bl      fl_pick
+3:      bl      gn_look                         // (the GPU's jobs of gxdn.s)
+        bl      fl_pick
         cbnz    x0, 6f
         bl      fl_njob
         cbnz    x1, 4f
@@ -384,8 +412,11 @@ fl_sched:
         ldr     x0, [x9]                        // here: a nap only, when a part's
         bl      wv_ready                        // experts hold the next pass back
         ADR_L   x3, fl_nap
-        cmp     x0, #0
-        csel    x3, x3, xzr, eq
+        cmp     x0, #0                          // or one waits for the GPU's job
+        ADR_L   x9, gn_njob
+        ldp     x9, x10, [x9]
+        ccmp    x9, x10, #0, ne
+        csel    x3, x3, xzr, ne
         ADR_L   x0, npu_hdone
         mov     x1, #FUTEX_WAIT_PRIVATE
         mov     w2, w20
@@ -502,6 +533,11 @@ fl_pick:
         ldr     x11, [x9, #FB_GEN]
         sub     w11, w20, w11
         tbnz    w11, #31, 5f                    // its job is not done
+        ldr     x11, [x9, #FB_GPU]              // nor the GPU's?
+        ADR_L   x16, gn_ndone
+        ldr     x16, [x16]
+        cmp     x11, x16
+        b.hi    5f
         ldp     x12, x13, [x9, #FB_STEP]        // its step, its number
         mov     x14, x19
         mov     x15, #NPU_SLOTS

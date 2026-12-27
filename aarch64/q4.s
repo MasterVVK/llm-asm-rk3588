@@ -2656,6 +2656,9 @@ q4_pf_hy_pass:
         ADR_L   x10, g_ctx
         ldr     x11, [x10, #CTX_BUF_BX]
         ldr     x12, [x10, #CTX_BUF_INJF]
+        ADR_L   x10, wv_sumx                    // (or the GPU's: wave.s)
+        ldr     x10, [x10]
+        add     x11, x11, x10
         add     x12, x12, x0, lsl #4
         stp     x11, x12, [x9, #PP_AX]
 1:      ret

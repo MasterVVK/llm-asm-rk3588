@@ -1,0 +1,172 @@
+; SPDX-License-Identifier: MIT
+; dnk: the second kernel of a DeltaNet layer's pass on the GPU (after dnc, before dnh4;
+; aarch64/shaders/KERNELS.md section 21). For a key head and four tokens: q and k by their norms,
+;   x = x (c / sqrt(sum x^2 + 1e-6)),  c = 1/sqrt(128) for q, 1 for k
+; in place, then the products of k_i with k_j (i < j) and q_j (i <= j), and from them and the
+; gates the numbers that dnh4 takes for the key head's two value heads (its u4).
+; The sums over the 128 rows: lane L does rows 8 L .. 8 L + 7 in turn from +0, then L + 8's to
+; L's, L + 4's, L + 2's, L + 1's (dnb_sum16 of the threads).
+;
+; Launch:
+;   SPD   .regs 64, flush-to-zero mode 0 (word 0 = 0x00000018), preload r60 (word 1 = 0x1000)
+;   WG    64 x 1 x 1 (4 warps); 4 workgroups a group of four tokens
+;   FAU   u0 = q and k (dnh4's u2), u1 = the gates: [group][value head] f32 d1 .. d4, b1 .. b4,
+;         u2 = the numbers (dnh4's u4), u3 = seed, u4 = half, u5 = norm
+; Check: scripts/valhall_dn7.py runs it in the emulator against a NumPy model.
+
+.regs 64
+.preload r60
+.wg_size 64
+.memorder relaxed                       ; the rows written in place are those that the lane has read
+.fau 0 kq q and k, 64 KiB a group
+.fau 1 gates [group][value head] f32 d1 .. d4, b1 .. b4
+.fau 2 num the numbers, 8 KiB a group
+.fau 3 seed w0 = 0x5F3759DF, w1 = 0xFFFFFE00
+.fau 4 half w0 = 0.5
+.fau 5 norm w0 = 1/sqrt(128), w1 = 1e-6
+.meta wgs_per_group 4
+.include "dn.inc"
+
+; registers
+;   r0-r31  four rows of k (token t at 4 t) and q (16 + 4 t), then the numbers     r32-r39 the sums
+;   of squares, then the factors, k's and q's     r40-r55 the products: k_i k_j for (0,1) (0,2) (0,3)
+;   (1,2) (1,3) (2,3), then k_i q_j for (0,0) (0,1) (1,1) (0,2) (1,2) (2,2) (0,3) .. (3,3)
+;   r56:r57, r58:r59 addresses     r60 the lane's number: group << 8 | key head << 4 | L
+
+    SHR 56, 60, 4
+    SHL 56, 56, 12                                         ; the head's 4 KiB
+    BITS 57, 60, 1, 3
+    SHLOR 56, 57, 4, 56                                    ; rows 8 L: 16 (L >> 1) + 256 (L & 1)
+    BITS 57, 60, 0, 1
+    SHLOR 56, 57, 8, 56
+    SHADDX.u64 [r58:r59], kq, [r56:r57].w0, shift:0x0
+.irp h, 0, 1
+.irp t, 0, 1, 2, 3
+    LOAD.i128.unsigned.slot0 @r{4 * \t}:r{4 * \t + 1}:r{4 * \t + 2}:r{4 * \t + 3}, [r58:r59], offset:{512 * \t + 128 * \h}
+    LOAD.i128.unsigned.slot0 @r{16 + 4 * \t}:r{17 + 4 * \t}:r{18 + 4 * \t}:r{19 + 4 * \t}, [r58:r59], offset:{2048 + 512 * \t + 128 * \h}
+.endr
+    NOP.wait0
+.irp r, 0, 1, 2, 3
+.irp i, 0, 1, 2, 3, 4, 5, 6, 7
+.if \h == 0 and \r == 0
+    FMA.f32 r{32 + \i}, r{4 * \i + \r}, r{4 * \i + \r}, 0x0
+.else
+    FMA.f32 r{32 + \i}, r{4 * \i + \r}, r{4 * \i + \r}, r{32 + \i}
+.endif
+.endr
+.endr
+.endr
+    TREE 32, 8, 0
+.irp i, 0, 1, 2, 3, 4, 5, 6, 7
+    FADD.f32 r{32 + \i}, r{32 + \i}, norm.w1
+.endr
+.irp i, 0, 1, 2, 3
+    SQINV {32 + \i}, {32 + \i}, 0, 1, 0
+.endr
+.irp i, 4, 5, 6, 7
+    SQINV {32 + \i}, {32 + \i}, 0, 0, norm.w0
+.endr
+
+; the products of rows \r of token i's k and token j's k (\q = 0) or q (1) into r\d
+.macro PROD d, i, j, q, h
+.irp r, 0, 1, 2, 3
+.if \h == 0 and \r == 0
+    FMA.f32 r\d, r{4 * \i + \r}, r{16 * \q + 4 * \j + \r}, 0x0
+.else
+    FMA.f32 r\d, r{4 * \i + \r}, r{16 * \q + 4 * \j + \r}, r\d
+.endif
+.endr
+.endm
+.irp h, 0, 1
+.irp t, 0, 1, 2, 3
+    LOAD.i128.unsigned.slot0 @r{4 * \t}:r{4 * \t + 1}:r{4 * \t + 2}:r{4 * \t + 3}, [r58:r59], offset:{512 * \t + 128 * \h}
+    LOAD.i128.unsigned.slot0 @r{16 + 4 * \t}:r{17 + 4 * \t}:r{18 + 4 * \t}:r{19 + 4 * \t}, [r58:r59], offset:{2048 + 512 * \t + 128 * \h}
+.endr
+    NOP.wait0
+.irp i, 0, 1, 2, 3, 4, 5, 6, 7
+.irp r, 0, 1, 2, 3
+    FMA.f32 r{4 * \i + \r}, r{4 * \i + \r}, r{32 + \i}, 0x0.neg
+.endr
+.endr
+.irp t, 0, 1, 2, 3
+    STORE.i128.slot0 @r{4 * \t}:r{4 * \t + 1}:r{4 * \t + 2}:r{4 * \t + 3}, [r58:r59], offset:{512 * \t + 128 * \h}
+    STORE.i128.slot0 @r{16 + 4 * \t}:r{17 + 4 * \t}:r{18 + 4 * \t}:r{19 + 4 * \t}, [r58:r59], offset:{2048 + 512 * \t + 128 * \h}
+.endr
+    PROD 40, 0, 1, 0, \h
+    PROD 41, 0, 2, 0, \h
+    PROD 42, 0, 3, 0, \h
+    PROD 43, 1, 2, 0, \h
+    PROD 44, 1, 3, 0, \h
+    PROD 45, 2, 3, 0, \h
+    PROD 46, 0, 0, 1, \h
+    PROD 47, 0, 1, 1, \h
+    PROD 48, 1, 1, 1, \h
+    PROD 49, 0, 2, 1, \h
+    PROD 50, 1, 2, 1, \h
+    PROD 51, 2, 2, 1, \h
+    PROD 52, 0, 3, 1, \h
+    PROD 53, 1, 3, 1, \h
+    PROD 54, 2, 3, 1, \h
+    PROD 55, 3, 3, 1, \h
+    NOP.wait0                                              ; the stores have read the rows
+.endr
+    TREE 40, 16, 0
+
+; the numbers of value heads jk and jk + 16: every lane has the same, lane L & 3 of the first
+; quad .. of all quads write the same bytes
+.irp v, 0, 1
+    SHR 56, 60, 8                                          ; the group
+    BITS 57, 60, 4, 4                                      ; the key head
+    IADD_IMM.i32 r57, r57, #{16 * \v}
+    SHL 58, 56, 10
+    SHLOR 58, 57, 5, 58
+    SHADDX.u64 [r58:r59], gates, [r58:r59].w0, shift:0x0
+    LOAD.i128.unsigned.slot0 @r16:r17:r18:r19, [r58:r59], offset:0
+    LOAD.i128.unsigned.slot0.wait0 @r20:r21:r22:r23, [r58:r59], offset:16
+    SHL 58, 56, 13
+    SHLOR 58, 57, 8, 58
+    SHADDX.u64 [r58:r59], num, [r58:r59].w0, shift:0x0
+    MOV.i32 r0, r16                                        ; D01 D02 D03 D04
+    FMA.f32 r1, r16, r17, 0x0.neg
+    FMA.f32 r2, r1, r18, 0x0.neg
+    FMA.f32 r3, r2, r19, 0x0.neg
+    FMA.f32 r24, r17, r18, 0x0.neg                         ; D13
+    FMA.f32 r25, r18, r19, 0x0.neg                         ; D24
+    FMA.f32 r12, r24, r19, 0x0.neg                         ; D14 D24 D34 D04
+    MOV.i32 r13, r25
+    MOV.i32 r14, r19
+    MOV.i32 r15, r3
+    FMA.f32 r4, r40, r17, 0x0.neg                          ; L21 L31 L41 L32, L42 L43
+    FMA.f32 r5, r41, r24, 0x0.neg
+    FMA.f32 r6, r42, r12, 0x0.neg
+    FMA.f32 r7, r43, r18, 0x0.neg
+    FMA.f32 r8, r44, r25, 0x0.neg
+    FMA.f32 r9, r45, r19, 0x0.neg
+    STORE.i128.slot0 @r0:r1:r2:r3, [r58:r59], offset:0
+    STORE.i128.slot0 @r20:r21:r22:r23, [r58:r59], offset:16
+    STORE.i128.slot0 @r4:r5:r6:r7, [r58:r59], offset:32
+    STORE.i64.slot0 @r8:r9, [r58:r59], offset:48
+    STORE.i128.slot0 @r12:r13:r14:r15, [r58:r59], offset:64
+    MOV.i32 r28, r46                                       ; token 1: C11 0 0 0, D01
+    MOV.i32 r29, 0x0
+    MOV.i32 r30, 0x0
+    MOV.i32 r31, 0x0
+    STORE.i128.slot0 @r28:r29:r30:r31, [r58:r59], offset:128
+    STORE.i32.slot0.wait0 @r0, [r58:r59], offset:144
+    FMA.f32 r28, r47, r17, 0x0.neg                         ; token 2
+    MOV.i32 r29, r48
+    STORE.i128.slot0 @r28:r29:r30:r31, [r58:r59], offset:160
+    STORE.i32.slot0.wait0 @r1, [r58:r59], offset:176
+    FMA.f32 r28, r49, r24, 0x0.neg                         ; token 3
+    FMA.f32 r29, r50, r18, 0x0.neg
+    MOV.i32 r30, r51
+    STORE.i128.slot0 @r28:r29:r30:r31, [r58:r59], offset:192
+    STORE.i32.slot0.wait0 @r2, [r58:r59], offset:208
+    FMA.f32 r28, r52, r12, 0x0.neg                         ; token 4
+    FMA.f32 r29, r53, r25, 0x0.neg
+    FMA.f32 r30, r54, r19, 0x0.neg
+    MOV.i32 r31, r55
+    STORE.i128.slot0 @r28:r29:r30:r31, [r58:r59], offset:224
+    STORE.i32.slot0.wait0 @r3, [r58:r59], offset:240
+.endr
+    NOP.end

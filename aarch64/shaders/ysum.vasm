@@ -1,0 +1,62 @@
+; SPDX-License-Identifier: MIT
+; ysum: the outputs of a token's experts into its sum, the bits of moe_acc_item (aarch64/moe.s):
+;   sum[t][c] = fma(y[row(t, j)][c], w(t, j), sum[t][c])   in fp32, for j = 0 .. 7 in turn
+; from the value that the CPU left there (the shared expert's part): sum[t] is a row of the
+; GPU's own, so what the CPU has stays as it was. The rows y are those that the down kernels
+; wrote, one a pair, anywhere in the outputs' area.
+;
+; A lane does 4 columns of a token, so a warp 64 of the 2048 and 32 warps a token: every message
+; of a warp is 256 bytes in one piece, a line a quad. 13 messages are 52 cycles of the
+; load/store unit a warp, its 32 FMAs 16: the memory is what this waits for.
+;
+; Launch:
+;   SPD   .regs 64, flush-to-zero mode 0 (word 0 = 0x00000018), preload r60 (word 1 = 0x1000)
+;   WG    64 x 1 x 1 (4 warps); 8 workgroups a token
+;   FAU   u0 = the sums: fp32 [token][2048]
+;         u1 = the outputs' area less a row of 8192 bytes (the numbers of the rows count from 1)
+;         u2 = the lists: 64 bytes a token: u32 row(t, 0 .. 7), fp32 w(t, 0 .. 7)
+;         u3 = the first values: fp32 [token][2048]
+; Check: scripts/valhall_ysum.py runs it in the emulator against a NumPy model of moe_acc_item.
+
+.regs 64
+.preload r60
+.wg_size 64
+.memorder relaxed                       ; the sums never alias the inputs
+.fau 0 sums fp32 [token][2048]
+.fau 1 rows the outputs' area less a row
+.fau 2 list 64 bytes a token: 8 rows' numbers, 8 weights
+.fau 3 first fp32 [token][2048]
+.meta dim 2048
+.meta used 8
+.meta wgs_per_token 8
+
+; registers
+;   r0-r31  the 8 rows' values, row j's at 4 j     r32-r35 the sums     r36-r43 the rows' numbers
+;   r44-r51 the weights     r52:r53, r54:r55 addresses     r56 the lane's offset in a row
+;   r60     the lane's number in the job: token << 9 | warp of the token << 4 | lane
+
+    LSHIFT_AND.i32 r56, r60, 0x17161514.b33, 0xFFFFFFFF
+    RSHIFT_AND.i32 r56, r56, 0x13121110.b33, 0xFFFFFFFF   ; 16 (r60 mod 512)
+    RSHIFT_AND.i32 r52, r60, 0xb0a0908.b11, 0xFFFFFFFF    ; the token
+    LSHIFT_AND.i32 r52, r52, 0x07060504.b22, 0xFFFFFFFF
+    SHADDX.u64 [r52:r53], list, [r52:r53].w0, shift:0x0
+    LOAD.i128.unsigned.slot0 @r36:r37:r38:r39, [r52:r53], offset:0
+    LOAD.i128.unsigned.slot0 @r40:r41:r42:r43, [r52:r53], offset:16
+    LOAD.i128.unsigned.slot1 @r44:r45:r46:r47, [r52:r53], offset:32
+    LOAD.i128.unsigned.slot1 @r48:r49:r50:r51, [r52:r53], offset:48
+    LSHIFT_AND.i32 r54, r60, 0x07060504.b00, 0xFFFFFFFF   ; 8192 token + the lane's offset
+    SHADDX.u64.wait0 [r52:r53], first, [r54:r55].w0, shift:0x0
+    LOAD.i128.unsigned.slot1 @r32:r33:r34:r35, [r52:r53], offset:0
+    SHADDX.u64 [r54:r55], sums, [r54:r55].w0, shift:0x0
+.irp j, 0, 1, 2, 3, 4, 5, 6, 7
+    LSHIFT_OR.i32 r52, r{36 + \j}, 0xF0E0D0C.b11, r56
+    SHADDX.u64 [r52:r53], rows, [r52:r53].w0, shift:0x0
+    LOAD.i128.unsigned.slot0 @r{4 * \j}:r{4 * \j + 1}:r{4 * \j + 2}:r{4 * \j + 3}, [r52:r53], offset:0
+.endr
+    NOP.wait01
+.irp j, 0, 1, 2, 3, 4, 5, 6, 7
+.irp d, 0, 1, 2, 3
+    FMA.f32 r{32 + \d}, r{4 * \j + \d}, r{44 + \j}, r{32 + \d}
+.endr
+.endr
+    STORE.i128.slot0.end @r32:r33:r34:r35, [r54:r55], offset:0

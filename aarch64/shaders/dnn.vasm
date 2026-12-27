@@ -1,0 +1,115 @@
+; SPDX-License-Identifier: MIT
+; dnn: the last kernel of a DeltaNet layer's pass on the GPU (after dnh4; aarch64/shaders/
+; KERNELS.md section 21): the gated norm of a value head's outputs (dnb_gn4 in aarch64/q35.s)
+; into the planes of O's input,
+;   ((o_c (1 / sqrt(sum o^2 / 128 + eps))) w_c) g(z_c),  g = sigmoid or silu (SIG), to fp16.
+; The sum over the 128 columns as dnk's: lane L does columns 8 L .. 8 L + 7 in turn, then L + 8's to
+; L's, L + 4's, L + 2's, L + 1's.
+;
+; Assembled with -DSIG=1 (sigmoid, the default) or 0 (silu).
+;
+; Launch:
+;   SPD   .regs 64, flush-to-zero mode 0 (word 0 = 0x00000018), preload r60 (word 1 = 0x1000)
+;   WG    64 x 1 x 1 (4 warps); 8 workgroups a group of four tokens
+;   FAU   u0 = o (dnh4's u5), u1 = z's planes (dnc's u0 + 1024 planes), u2 = the planes of O's
+;         input, fp16, 4 KiB each: a line of 8 channels a token, 16 planes a head
+;         u3 .. u10, u12 = the constants of gate.inc, u11 = w, f32 [128], u13 = seed,
+;         u14 = mean: w0 = 1/128, w1 = eps
+; Check: scripts/valhall_dn7.py runs it in the emulator against a NumPy model.
+
+.regs 64
+.preload r60
+.wg_size 64
+.memorder relaxed                       ; the outputs never alias the inputs
+.fau 0 oin o before the gated norm, 64 KiB a group
+.fau 1 zin z's planes, fp16, 4160 bytes a plane
+.fau 2 out the planes of O's input, fp16, 4 KiB a plane
+.fau 3 ex w0 = 0x42AEAC50 (87.33654, -exp_lo), w1 = log2e
+.fau 4 ln2 w0 = ln2_hi, w1 = ln2_lo
+.fau 5 p65 w0 = c6, w1 = c5
+.fau 6 p43 w0 = c4, w1 = c3
+.fau 7 rcp w0 = 8/17, w1 = 24/17
+.fau 8 half w0 = 0.5
+.fau 9 big w1 = 2^100
+.fau 10 tiny w0 = 2^-100, w1 = 0x0D800000 (2^-100's bits)
+.fau 11 wn the norm's weight, f32 [128]
+.fau 12 rfix w0 = 0x3FFFFFFF (2 - 2^-23), w1 = 0x3F000001 (its reciprocal, rounded)
+.fau 13 seed w0 = 0x5F3759DF, w1 = 0xFFFFFE00
+.fau 14 mean w0 = 1/128, w1 = eps
+.ifndef SIG
+.set SIG 1
+.endif
+.meta sig {SIG}
+.meta wgs_per_group 8
+.include "gate.inc"
+.include "dn.inc"
+
+; registers
+;   r0-r31  o: column c, token t at 4 c + t     r32-r35 the sums, then 1 / rms
+;   r32-r47 z's lines, fp16: token t at 4 t; then the results     r48-r59 temporaries
+;   r60 the lane's number: group << 9 | head << 4 | L     r61     r62:r63 the output's address
+
+    SHR 48, 60, 4
+    SHL 48, 48, 11
+    BITS 49, 60, 0, 4
+    SHLOR 48, 49, 7, 48
+    SHADDX.u64 [r50:r51], oin, [r48:r49].w0, shift:0x0
+.irp c, 0, 1, 2, 3, 4, 5, 6, 7
+    LOAD.i128.unsigned.slot0 @r{4 * \c}:r{4 * \c + 1}:r{4 * \c + 2}:r{4 * \c + 3}, [r50:r51], offset:{16 * \c}
+.endr
+    SHL 48, 49, 5
+    SHADDX.u64 [r50:r51], wn, [r48:r49].w0, shift:0x0
+    LOAD.i128.unsigned.slot1 @r40:r41:r42:r43, [r50:r51], offset:0
+    LOAD.i128.unsigned.slot1.wait0 @r44:r45:r46:r47, [r50:r51], offset:16
+.irp c, 0, 1, 2, 3, 4, 5, 6, 7
+.irp t, 0, 1, 2, 3
+.if \c == 0
+    FMA.f32 r{32 + \t}, r{4 * \c + \t}, r{4 * \c + \t}, 0x0
+.else
+    FMA.f32 r{32 + \t}, r{4 * \c + \t}, r{4 * \c + \t}, r{32 + \t}
+.endif
+.endr
+.endr
+    TREE 32, 4, 48
+.irp t, 0, 1, 2, 3
+    FMA.f32 r{32 + \t}, r{32 + \t}, mean.w0, 0x0.neg
+    FADD.f32 r{32 + \t}, r{32 + \t}, mean.w1
+    SQINV {32 + \t}, {32 + \t}, 48, 1, 0
+.endr
+    NOP.wait1
+.irp c, 0, 1, 2, 3, 4, 5, 6, 7
+.irp t, 0, 1, 2, 3
+    FMA.f32 r{4 * \c + \t}, r{4 * \c + \t}, r{32 + \t}, 0x0.neg
+.endr
+.irp t, 0, 1, 2, 3
+    FMA.f32 r{4 * \c + \t}, r{4 * \c + \t}, r{40 + \c}, 0x0.neg
+.endr
+.endr
+    BITS 48, 60, 0, 9                                      ; the plane
+    SHR 50, 60, 9
+    SHL 50, 50, 6                                          ; the group's lines
+    SHLOR 52, 48, 12, 50
+    SHADDX.u64 [r62:r63], out, [r52:r53].w0, shift:0x0
+    SHL 54, 48, 6
+    IADD.u32 r52, r52, r54
+    SHADDX.u64 [r54:r55], zin, [r52:r53].w0, shift:0x0
+.irp t, 0, 1, 2, 3
+    LOAD.i128.unsigned.slot0 @r{32 + 4 * \t}:r{33 + 4 * \t}:r{34 + 4 * \t}:r{35 + 4 * \t}, [r54:r55], offset:{64 + 16 * \t}
+.endr
+    NOP.wait0
+.irp c, 0, 1, 2, 3, 4, 5, 6, 7
+.irp t, 0, 1, 2, 3
+    FADD.f32 r60, r{32 + 4 * \t + (\c >> 1)}.h{\c & 1}, 0x0.neg
+    GATE 60, 48, {SIG}
+    FMA.f32 r{4 * \c + \t}, r{4 * \c + \t}, r50, 0x0.neg
+.endr
+.endr
+.irp t, 0, 1, 2, 3
+.irp p, 0, 1, 2, 3
+    V2F32_TO_V2F16 r{32 + 4 * \t + \p}, r{8 * \p + \t}, r{8 * \p + 4 + \t}
+.endr
+.endr
+.irp t, 0, 1, 2
+    STORE.i128.slot0 @r{32 + 4 * \t}:r{33 + 4 * \t}:r{34 + 4 * \t}:r{35 + 4 * \t}, [r62:r63], offset:{16 * \t}
+.endr
+    STORE.i128.slot0.end @r44:r45:r46:r47, [r62:r63], offset:48

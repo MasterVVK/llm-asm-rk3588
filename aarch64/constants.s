@@ -30,6 +30,7 @@
         .equ SYS_sched_setaffinity, 122
         .equ SYS_sched_getaffinity, 123
         .equ SYS_futex,         98
+        .equ SYS_nanosleep,     101
         .equ FUTEX_WAIT_PRIVATE, 128
         .equ FUTEX_WAKE_PRIVATE, 129
         .equ MIDR_PART_A55,     0xD05
@@ -762,5 +763,30 @@
         .equ QF_SAVE_N,   184             // the attention's items (across gpux_amode)
         .equ QF_CUT,      192             // a snapshot's position (q35_cut), or n
         .equ QF_SZ,       208
+        .equ    QP_S, 0                         // q35_prefill's layer and pass (qp)
+        .equ    QP_DNB, 8
+        .equ    QP_B, 16
+        .equ    QP_POS0, 24
+        .equ    QP_ROW, 32
+        .equ    QP_M, 40
+        .equ    QP_BA, 48
+        .equ    QP_CONV, 56
+        .equ    QP_QN, 64
+        .equ    QP_KN, 72
+        .equ    QP_SHG, 80
+        .equ    QP_GATE, 88
+        .equ    QP_NKH, 96
+        .equ    QP_DTA, 104                     // the layer's dt bias and A
+        .equ    QP_UD, 112                      // q35_rows_item: rows, their
+        .equ    QP_US, 120                      // stride in bytes, their values
+        .equ    QP_UM, 128
+        .equ    QP_PD, 136                      // q35_pack_item: the same
+        .equ    QP_PS, 144
+        .equ    QP_PK, 152
+        .equ    QP_BA16, 160                    // b, a's BF16 rows (q4_rows_bf16), or 0
+        .equ    QP_GR, 168                      // q35_grp_item: 1: q35_rows_item first,
+        .equ    QP_GF1, 176                     // then per token the item QP_GF1 and
+        .equ    QP_GF2, 184                     // QP_GF2 (0: none)
+        .equ    QP_MI, 192                      // q35_mnp_item: its parts
         .equ QP_SZ,       200
         .equ PP_SZ,       184

@@ -114,15 +114,16 @@
         .equ GDK_DN5,   4
         .equ GDK_XQ,    5               // the rows of x for gate/up
         .equ GDK_N,     6
+        .equ GDK_SUM,   6               // a part's sums (ysum: gd_sum_init)
 
         .equ GDD_TSD,   0               // the descriptors' page (uncached):
         .equ GDD_SPD,   0x40            // TSD, each kernel's SPD, a batch's FAU
         .equ GDD_FAU,   0x200           // tables: gate/up's, SwiGLU's, down's,
         .equ GDD_FAUN,  0x80            // the rows'
-        .equ GDD_SET,   (4 * GDD_FAUN)
+        .equ GDD_SET,   (5 * GDD_FAUN)  // and the sums'
         .equ GDT_BASE,  0x800           // in the sync object's page: a batch's
         .equ GDT_SET,   64              // start and end, time and cycles each
-        .if     GDD_SPD + 64 * GDK_N > GDD_FAU || GDD_FAU + GD_SETS * GDD_SET > 4096 || GDT_BASE + GD_SETS * GDT_SET > 4096
+        .if     GDD_SPD + 64 * (GDK_SUM + 1) > GDD_FAU || GDD_FAU + GD_SETS * GDD_SET > 4096 || GDT_BASE + GD_SETS * GDT_SET > EVT_GN
         .error  "GD_SETS, GDK_N: the descriptors' page, the times'"
         .endif
 
@@ -140,7 +141,9 @@
         .equ GDS_JOB,   80              // its job, the pairs that its groups
         .equ GDS_LIST,  88              // count from: the job's, or GDS_PC
         .equ GDS_Y,     96              // the row of outputs of its first slot
-        .equ GDS_G,     104             // the groups, as in MO_GRP
+        .equ GDS_SUM,   104             // the part of wave.s whose last batch this
+                                        // is, if the GPU has all of its groups
+        .equ GDS_G,     112             // the groups, as in MO_GRP
         // a slot's pair: u32 t << 4 | j, -1: none
         .equ GDS_T,     (GDS_G + 8 * GD_BLOCKS)
         .equ GDS_PC,    (GDS_T + 4 * GD_SLOTS) // copies of the pairs (gd_eclaim)
@@ -171,7 +174,8 @@
         .equ GDC_CYC,   56
         .equ GDC_WAIT,  64
         .equ GDC_E,     72              // pairs before their layer's last pass
-        .equ GDC_N,     10
+        .equ GDC_SUM,   80              // tokens summed by the GPU
+        .equ GDC_N,     11
 
         .equ MO_LIST,   0               // mo_st (moe.s)
         .equ MO_GRP,    8
@@ -182,11 +186,12 @@
 
         .text
         .global gd_init, gd_plan, gd_post, gd_finish, gd_groups, gd_report
+        .global gd_on, gd_qend                  // (gxdn.s)
         .global gd_count0
         .global gd_close, gd_ends
         .global gd_fresh, gd_up, gd_mq8, gd_src, gd_my0, gd_y
         .global gd_elay, gd_kick, gd_own, gd_layer, gd_hang, gd_sides, gd_aopt, gd_aheadp, gd_few
-        .global gd_wjob, gd_waited, gd_rows, gd_src
+        .global gd_wjob, gd_waited, gd_rows, gd_src, gd_eta, gd_sa, gd_sb, gd_sl
         .global gd_stop, gd_idle, gd_meta_num, gx_load_meta, gx_load_code, gx_begin
         .global gx_end, gx_emit, gd_put_ms, gd_tpu
 
@@ -337,8 +342,11 @@ gd_init:
         str     x12, [x9, #8]
         add     x9, x23, x10
         add     x9, x9, x12
-        ldr     x10, =(8192 + CS_RING_SIZE + GDK_N * (GD_KMAX + 4096))
+        ldr     x10, =(8192 + CS_RING_SIZE + (GDK_N + 1) * (GD_KMAX + 4096) + 64 * RUN_MAX + 8192)
         add     x9, x9, x10             // with the sync page, the descriptors,
+        mov     x10, #RUN_MAX           // the sums and their first values,
+        mul     x10, x10, x20
+        add     x9, x9, x10, lsl #3
         ADR_L   x10, gpu_alloc_limit    // the ring, the code
         str     x9, [x10]
         ldr     x10, [x19, #CTX_N_USED] // u32 for each row of buf_my
@@ -423,13 +431,15 @@ gd_init:
         ccmp    x13, #0, #4, ne
         b.eq    6f
         bl      gd_tables
+        bl      gd_sum_init
         mrs     x9, cntfrq_el0
         ldr     x10, =1000000
         udiv    x9, x9, x10
         ADR_L   x10, gd_tpu
         str     x9, [x10]
         bl      gd_rank_init
-        bl      ga_init                 // the attention's part (gxattn.s), before
+        bl      gn_init                 // DeltaNet's part (gxdn.s), the
+        bl      ga_init                 // attention's (gxattn.s), before
         bl      gx_pick_cpus            // the thread; gx_tcpu[0]: its CPU
         mov     x0, #GD_STACK
         bl      sys_mmap_anon
@@ -581,6 +591,68 @@ gd_load:
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #64
+        ret
+
+// void gd_sum_init(void): the kernel that sums the experts' outputs of a part of
+// wave.s's (ysum.vasm) and its rows, a run's each: gd_sa the sums, gd_sb what they
+// begin with, gd_sl the lists; all 0 when there is no such kernel, or it is one for
+// other sizes: then the threads do it (moe_acc_item)
+gd_sum_init:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        ADR_L   x0, gdn_sum
+        bl      gx_load_meta
+        cbz     x0, 9f
+        ADR_L   x19, g_ctx
+        ldr     x20, [x19, #CTX_DIM]
+        ADR_L   x0, gds_mdim
+        bl      gd_meta_num
+        cbz     x1, 9f
+        cmp     x0, x20
+        b.ne    9f
+        ADR_L   x0, gds_mused
+        bl      gd_meta_num
+        cbz     x1, 9f
+        ldr     x9, [x19, #CTX_N_USED]
+        cmp     x0, x9
+        ccmp    x9, #8, #0, eq
+        b.ne    9f
+        ADR_L   x0, gds_mwgs
+        bl      gd_meta_num
+        cbz     x1, 9f
+        ADR_L   x9, gd_swgs
+        str     x0, [x9]
+        ADR_L   x0, gdn_sum
+        ADR_L   x9, gd_desc
+        ldr     x1, [x9]
+        add     x1, x1, #(GDD_SPD + 64 * GDK_SUM)
+        bl      gx_load_code
+        cbz     x0, 9f
+        ADR_L   x9, gd_kern
+        str     x1, [x9, #(8 * GDK_SUM)]
+        ldr     x9, [x19, #CTX_MAX_SEQ]
+        mov     x21, #RUN_MAX
+        cmp     x21, x9
+        csel    x21, x21, x9, ls
+        mul     x21, x21, x20
+        lsl     x21, x21, #2            // bytes of the rows
+        lsl     x0, x21, #1
+        add     x0, x0, #(64 * RUN_MAX)
+        ldr     x1, =GMEM_DATA_CACHED
+        bl      gpu_alloc
+        cbz     x0, 9f
+        add     x10, x0, x21
+        add     x11, x10, x21
+        ADR_L   x9, gd_sb
+        str     x10, [x9]
+        ADR_L   x9, gd_sl
+        str     x11, [x9]
+        ADR_L   x9, gd_sa
+        str     x0, [x9]
+9:      ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
         ret
 
 // uint64 gx_load_meta(const char *name x0) -> 1 if NAME.meta is in gx_meta,
@@ -1378,7 +1450,8 @@ gd_import:
         csel    x27, x11, x12, lo
         cmp     x10, #GS_IMP_SLOTS
         b.hs    6f
-        mov     x0, x10
+        bl      gx_lock
+        ldr     x0, [x19, #24]
         bl      gpu_import_slot
         ldr     x9, [x19, #16]
         madd    x9, x9, x25, x26
@@ -1386,7 +1459,7 @@ gd_import:
         and     x9, x9, #4095
         madd    x1, x27, x25, x9
         bl      gpu_import
-        tbnz    x0, #63, 6f
+        tbnz    x0, #63, 62f
         bl      gpu_import_mmap
         cbz     x0, 61f
         ldr     x9, [x19, #16]
@@ -1407,6 +1480,7 @@ gd_import:
         madd    x12, x27, x25, x11      // all within that reach?
         lsr     x12, x12, #37
         cbnz    x12, 61f
+        bl      gx_unlock
         lsr     x11, x11, #6
         lsr     x12, x25, #6
         ADR_L   x13, gd_off
@@ -1452,6 +1526,7 @@ gd_import:
         str     x21, [x19]
         b       8f
 61:     bl      gpu_import_drop         // whatever stage it reached
+62:     bl      gx_unlock
 6:      GD_SAY  gdm_imp0
 7:      mov     x9, #-1                 // the end (gd_idle: no call of gpu.s
         stlr    x9, [x19]               // comes after it)
@@ -1511,6 +1586,7 @@ gd_run:
         ADR_L   x9, gd_set
         mov     x10, #GDS_SZ
         madd    x21, x21, x10, x9
+        str     xzr, [x21, #GDS_SUM]
         mov     x0, x21
         cbnz    x22, 11f
         bl      gd_claim
@@ -1551,6 +1627,7 @@ gd_run:
         b       1b
 21:     ldr     x0, [x21, #GDS_JOB]
         ldr     x1, [sp, #48]
+        ldr     x2, [x21, #GDS_SUM]
         bl      wv_took
         b       1b
 8:      bl      gd_stop
@@ -1678,6 +1755,7 @@ gd_wclaim:
         str     x0, [x19, #GDS_NG]
         stp     x2, x1, [x19, #GDS_BL]
         str     x3, [x19, #GDS_Y]
+        str     x5, [x19, #GDS_SUM]
         ldr     x9, [x4, #GDJ_LIST]
         stp     x4, x9, [x19, #GDS_JOB]
         mov     x0, x2
@@ -1712,6 +1790,26 @@ gd_wjob:
 // void gd_waited(uint64 ticks x0): the main thread's wait for a part. Leaf.
 gd_waited:
         GD_ADD  GDC_WAIT, x0
+        ret
+
+// uint64 gd_eta(void) -> x0: when the GPU has finished what it has, now if it has
+// nothing (ticks of the counter), x1: its ticks a block after that, a batch's fixed
+// time shared out, both as the last batches took. Leaf, x9, x10.
+gd_eta:
+        ADR_L   x9, gd_tb
+        ldr     x1, [x9]
+        mov     x9, #GD_BLOCKS
+        mov     x10, #GD_FIX
+        madd    x1, x1, x9, x10                 // us a full batch
+        ADR_L   x10, gd_tpu
+        ldr     x10, [x10]
+        mul     x1, x1, x10
+        udiv    x1, x1, x9
+        mrs     x10, cntvct_el0
+        ADR_L   x9, gd_qend
+        ldr     x0, [x9]
+        cmp     x0, x10
+        csel    x0, x0, x10, hi
         ret
 
 // uint64 gd_room(void) -> the blocks that a batch can have: GD_BLOCKS, or as many
@@ -1934,7 +2032,25 @@ gd_fill:
         ldr     x9, [x9]
         add     x10, x9, x10, lsl #2
         str     x10, [x0, #(2 * GDD_FAUN)]
-        ldp     x21, x22, [sp, #32]
+        ldr     x11, [x20, #GDJ_W]      // a part's: which row each pair has, for
+        ADR_L   x14, gd_sl              // the sums
+        ldr     x14, [x14]
+        cbz     x11, 5f
+        cbz     x14, 5f
+        add     x10, x19, #GDS_T
+        ldr     x13, [x19, #GDS_Y]
+        ldr     x12, [x19, #GDS_BL]
+        lsl     x12, x12, #3
+4:      ldr     w9, [x10], #4
+        add     w13, w13, #1            // (from 1)
+        tbnz    w9, #31, 41f
+        lsr     w11, w9, #4             // t
+        and     w9, w9, #15             // j
+        add     x11, x14, x11, lsl #6
+        str     w13, [x11, x9, lsl #2]
+41:     subs    x12, x12, #1
+        b.ne    4b
+5:      ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
         ret
@@ -2060,7 +2176,41 @@ gd_submit:
         add     x1, x20, #(2 * GDD_FAUN)
         mov     x2, #8
         bl      gd_emit
-        bl      gx_end
+        ldr     x0, [x19, #GDS_SUM]     // a part's last ones, and the GPU had
+        cbz     x0, 1f                  // them all: the sums (ysum)
+        bl      wv_span_rows
+        mov     x9, x0                  // its first token in the run, its tokens
+        mov     x23, x1
+        ADR_L   x10, g_ctx
+        ldr     x10, [x10, #CTX_DIM]
+        lsl     x10, x10, #2            // bytes of a row
+        add     x20, x20, #(4 * GDD_FAUN)
+        ADR_L   x11, gd_sa
+        ldr     x11, [x11]
+        madd    x11, x9, x10, x11
+        ADR_L   x12, gd_y
+        ldr     x12, [x12]
+        sub     x12, x12, x10
+        stp     x11, x12, [x20]
+        ADR_L   x0, gd_sl
+        ldr     x0, [x0]
+        add     x0, x0, x9, lsl #6
+        ADR_L   x12, gd_sb
+        ldr     x12, [x12]
+        madd    x12, x9, x10, x12
+        stp     x0, x12, [x20, #16]
+        lsl     x1, x23, #6
+        bl      gpu_cache_clean
+        ADR_L   x9, gd_swgs
+        ldr     x9, [x9]
+        mul     x3, x23, x9
+        mov     x0, #GDK_SUM
+        mov     x1, x20
+        mov     x2, #4
+        bl      gd_emit
+        mov     x11, x23
+        GD_ADD  GDC_SUM, x11
+1:      bl      gx_end
         str     x0, [x19, #GDS_SEQ]
         mov     x20, x1
         ADR_L   x9, gd_tb               // when it will be done
@@ -2084,12 +2234,30 @@ gd_submit:
         ldp     x29, x30, [sp], #64
         ret
 
+// void gx_lock(void), gx_unlock(void): calls of gpu.s from more than one thread: its
+// staged instructions, the arguments of its ioctls. Leaves, x9, x10.
+gx_lock:
+        ADR_L   x9, gx_lk
+        mov     w10, #1
+1:      swpa    w10, w10, [x9]
+        cbz     w10, 2f
+        yield
+        mov     w10, #1
+        b       1b
+2:      ret
+gx_unlock:
+        ADR_L   x9, gx_lk
+        stlr    wzr, [x9]
+        ret
+
 // void gx_begin(uint64 *times x0): a job begins: its times (in the event page) are 0
-// until written; the GPU's timestamp and cycle count go there
+// until written; the GPU's timestamp and cycle count go there. No other thread
+// begins one before gx_end
 gx_begin:
         stp     x29, x30, [sp, #-32]!
         str     x19, [sp, #16]
         mov     x19, x0
+        bl      gx_lock
         stp     xzr, xzr, [x0]
         stp     xzr, xzr, [x0, #16]
         mov     x1, #64
@@ -2112,7 +2280,8 @@ gx_begin:
         ldp     x29, x30, [sp], #32
         ret
 
-// gx_end(void) -> x0 the job's number, x1 0 or -errno: the GPU's caches
+// gx_end(void) -> x0 the job's number, x1 0 or -errno, x2 1: the GPU may have it
+// (gpu_submit): the GPU's caches
 // cleaned, the time and count again, the completion, and into the ring with it
 gx_end:
         stp     x29, x30, [sp, #-32]!
@@ -2129,6 +2298,8 @@ gx_end:
         bl      gpu_cs_tail
         mov     x19, x0
         bl      gpu_submit
+        bl      gx_unlock
+        mov     x2, x1
         mov     x1, x0
         mov     x0, x19
         ldr     x19, [sp, #16]
@@ -2361,7 +2532,8 @@ gd_report:
         blr     x9
         b       1b
 2:      GD_SAY  gdm_nl
-9:      bl      ga_report
+9:      bl      gn_report
+        bl      ga_report
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #32
         ret
@@ -2406,6 +2578,8 @@ gdr_p:  ldr     x1, [x0, #GDC_P]
 gdr_l:  ldr     x1, [x0, #GDC_L]
         b       gdr_num
 gdr_e:  ldr     x1, [x0, #GDC_E]
+        b       gdr_num
+gdr_sum: ldr    x1, [x0, #GDC_SUM]
         b       gdr_num
 gdr_all: ldr    x1, [x0, #GDC_ALL]
 gdr_num: mov    x0, #2
@@ -2508,7 +2682,8 @@ gd_knames:                              // name, the type's key, the type, the
         .quad   gdn_xq, gds_mrows, gds_q4k, gds_me
 gd_rep: .quad   gdr_s0, gdr_p, gdr_s1, gdr_all, gdr_s2, gdr_l, gdr_s3, gdr_g
         .quad   gdr_s31, gdr_b, gdr_s4, gdr_busy, gdr_s5, gdr_tb, gdr_s6
-        .quad   gdr_mhz, gdr_s7, gdr_wait, gdr_s8, gdr_e, gdr_s9, 0, 0, 0
+        .quad   gdr_mhz, gdr_s7, gdr_wait, gdr_s8, gdr_e, gdr_s9, gdr_sum
+        .quad   gdr_s10, 0, 0, 0
 gdr_s0: .asciz "[asm-llm] gpu    : "
 gdr_s1: .asciz " of "
 gdr_s2: .asciz " pairs of the experts of "
@@ -2519,13 +2694,18 @@ gdr_s5: .asciz " ms ("
 gdr_s6: .asciz " us a block of 8, "
 gdr_s7: .asciz " MHz), waited for "
 gdr_s8: .asciz " ms; "
-gdr_s9: .asciz " pairs before their layer's last pass"
+gdr_s9: .asciz " pairs before their layer's last pass, the sums of "
+gdr_s10: .asciz " tokens"
 gdn_gu: .asciz "dq4_gu"
 gdn_sw4: .asciz "swq8_dq4"
 gdn_sw5: .asciz "swq8_dq5"
 gdn_dn4: .asciz "dq4_dn"
 gdn_dn5: .asciz "dq5_dn"
 gdn_xq: .asciz "xq8_dq4"
+gdn_sum: .asciz "ysum"
+gds_mdim: .asciz "meta dim"
+gds_mused: .asciz "meta used"
+gds_mwgs: .asciz "meta wgs_per_token"
 gds_meta: .asciz ".meta"
 gds_bin: .asciz ".bin"
 gds_mtype: .asciz "meta type"
@@ -2589,6 +2769,7 @@ gd_gen: .skip   64                      // futex words: jobs posted, this one
 gd_fin: .skip   64                      // is done, the thread is gone
 gd_gone: .skip  8
 gd_quit: .skip  8
+gx_lk:  .skip   8                       // gx_lock's
 gd_on:  .skip   8                       // 1: layers may have a part of the GPU
 gd_up:  .skip   8                       // the thread runs
 gd_desc: .skip  8                       // the descriptors' page
@@ -2604,6 +2785,10 @@ gd_mq8: .skip   8                       // buf_mq8 in the GPU's memory (0: it is
 gd_mq8n: .skip  8                       // not), the one before it
 gd_y:   .skip   8                       // the outputs' area, its rows in use
 gd_yn:  .skip   8
+gd_sa:  .skip   8                       // gd_sum_init's rows (0: no such kernel):
+gd_sb:  .skip   8                       // the sums, what they begin with, 64 bytes a
+gd_sl:  .skip   8                       // token: 8 rows of gd_y (from 1), 8 weights
+gd_swgs: .skip  8                       // workgroups a token
 gd_src: .skip   8                       // u32 for each row of buf_my: 1 + the row of
 gd_srcn: .skip  8                       // gd_y that has its values, 0: none; bytes
 gd_my0: .skip   8                       // buf_my's first row
@@ -2624,7 +2809,7 @@ gd_ahead: .skip 8                       // and in the layer (gd_layer, gd_own)
 gd_cnt: .skip   8 * GDC_N
 gd_size: .skip  8 * GDB_N + 16          // of a batch's buffers, of buf_mq8, gd_y
 gd_rows: .skip  8                       // rows of gd_y
-gd_kern: .skip  8 * GDK_N
+gd_kern: .skip  8 * (GDK_N + 1)
 gd_gsz: .skip   64 + 8                  // u16 by size
 gd_sz:  .skip   4 * (GD_B + 2)
 gd_rank: .skip  GD_B

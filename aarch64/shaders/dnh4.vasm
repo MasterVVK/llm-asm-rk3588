@@ -1,0 +1,277 @@
+; SPDX-License-Identifier: MIT
+; dnh4: Gated DeltaNet's heads over a pass of the prompt, four tokens at a time: the recurrence
+; of dnb_head4 (aarch64/q35.s) with the state read and written once for the four:
+;   x_t = S^T k_t      r_t = v_t - D0t x_t      delta_t = (r_t - sum i<t L_ti delta_i) b_t
+;   y_t = S^T q_t      o_t = D0t y_t + sum i<=t C_it delta_i
+;   S'  = D04 S + sum i (D_i4 delta_i) k_i^T
+; A column's sums over the 128 rows of S are 8 chains of 16 rows (segment s: rows 16 s ..), each
+; from +0 in the order of the rows, and then ((0 + 4) + (2 + 6)) + ((1 + 5) + (3 + 7)): the
+; order that dnb_head4t of the threads has too, so either gives the same bits.
+;
+; A warp holds four columns of a head, C .. C + 3 = 4 p: lane L = 2 s + h keeps the rows of
+; segment s of columns C + 2 h and C + 2 h + 1 in registers for the whole pass, and adds up the
+; segments by rotations of the lanes (8, 4, 2). Every message of a warp is a line a quad: k and q
+; lie by message, the 8 segments' four rows side by side. All lanes solve for the deltas; of the
+; outputs lane s has token s mod 4 of its column s >> 2.
+;
+; Launch:
+;   SPD   .regs 64, flush-to-zero mode 0 (word 0 = 0x00000018), preload r60 (word 1 = 0x1000)
+;   WG    64 x 1 x 1 (4 warps); 8 workgroups a head: head j0 + (workgroup >> 3)
+;   FAU   u0 = the state after the pass, u1 = before it (the CPU's slots: head j at 64 KiB j, four
+;         blocks of 32 columns, each 128 rows of 32 f32; u0 = u1 is allowed)
+;         u2 = k and q: [group][key head][k, q][token][4][8 segments][4 rows] f32, 64 KiB a group
+;         u3 = v: [group][head][column][token] f32, 64 KiB a group
+;         u4 = the group's numbers a head, 256 bytes, 8 KiB a group: D01 D02 D03 D04, b1 .. b4,
+;              L21 L31 L41 L32, L42 L43 - -, D14 D24 D34 D04, and at 128 + 32 t token t's C_1t ..
+;              C_4t (0 for i > t), D0t
+;         u5 = o before the gated norm, as v
+;         u6.w0 = groups, u6.w1 = j0
+; Check: scripts/valhall_dnh4.py runs it in the emulator against a NumPy model.
+
+.regs 64
+.preload r60
+.wg_size 64
+.memorder relaxed                       ; the outputs never alias the inputs read in flight
+.fau 0 sout the state after the pass, f32, the CPU's layout
+.fau 1 sin the state before it
+.fau 2 kq k and q, 64 KiB a group
+.fau 3 vin v, 64 KiB a group
+.fau 4 num the numbers, 8 KiB a group
+.fau 5 oout o before the gated norm, 64 KiB a group
+.fau 6 job w0 = groups of four tokens, w1 = the first value head
+.meta wgs_per_head 8
+
+; registers
+;   r0-r31  S: row r, column h' at 2 r + h'        r32-r39 x, then delta: token t at 2 t + h'
+;   r40-r47 y, the numbers                         r48-r55 two messages, temporaries
+;   r56, r57, r58, r59 the offsets in k and q, v, the numbers, o       r60:r61 an address
+;   r62 groups left     r63 L
+
+; message m of a chain (token m >> 2, rows 4 (m & 3) ..) from the buffer at \b into the sums at \a
+.macro CHAIN a, b, m
+.irp r, 0, 1, 2, 3
+.irp h, 0, 1
+.if \m % 4 == 0 and \r == 0
+    FMA.f32 r{\a + 2 * (\m >> 2) + \h}, r{2 * (\m % 4 * 4 + \r) + \h}, r{\b + \r}, 0x0
+.else
+    FMA.f32 r{\a + 2 * (\m >> 2) + \h}, r{2 * (\m % 4 * 4 + \r) + \h}, r{\b + \r}, r{\a + 2 * (\m >> 2) + \h}
+.endif
+.endr
+.endr
+.endm
+
+; the 16 messages from the address r60:r61 + \o, two in flight, into the sums at \a
+.macro CHAINS a, o
+    LOAD.i128.unsigned.slot0 @r48:r49:r50:r51, [r60:r61], offset:{\o}
+    LOAD.i128.unsigned.slot1.wait0 @r52:r53:r54:r55, [r60:r61], offset:{\o + 128}
+.irp n, 0, 2, 4, 6, 8, 10, 12
+    CHAIN \a, 48, \n
+    LOAD.i128.unsigned.slot0.wait1 @r48:r49:r50:r51, [r60:r61], offset:{\o + 128 * (\n + 2)}
+    CHAIN \a, 52, {\n + 1}
+    LOAD.i128.unsigned.slot1.wait0 @r52:r53:r54:r55, [r60:r61], offset:{\o + 128 * (\n + 3)}
+.endr
+    CHAIN \a, 48, 14
+    NOP.wait1
+    CHAIN \a, 52, 15
+.endm
+
+; the segments' sums at \a .. + 7 into their sum, the same in every lane of a column
+.macro ADDUP a
+.irp i, 0, 1, 2, 3, 4, 5, 6, 7
+    CLPER.i32.rotate r{48 + \i}, r{\a + \i}, 0xB0A0908.b00
+.endr
+.irp i, 0, 1, 2, 3, 4, 5, 6, 7
+    FADD.f32 r{\a + \i}, r{\a + \i}, r{48 + \i}
+.endr
+.irp i, 0, 1, 2, 3, 4, 5, 6, 7
+    CLPER.i32.rotate r{48 + \i}, r{\a + \i}, 0x7060504.b00
+.endr
+.irp i, 0, 1, 2, 3, 4, 5, 6, 7
+    FADD.f32 r{\a + \i}, r{\a + \i}, r{48 + \i}
+.endr
+.irp i, 0, 1, 2, 3, 4, 5, 6, 7
+    CLPER.i32.rotate r{48 + \i}, r{\a + \i}, 0x3020100.b22
+.endr
+.irp i, 0, 1, 2, 3, 4, 5, 6, 7
+    FADD.f32 r{\a + \i}, r{\a + \i}, r{48 + \i}
+.endr
+.endm
+
+; message m of the update (rows 4 (m >> 2) .., token m & 3) from the buffer at \b
+.macro UPDATE b, m
+.if \m % 4 == 0
+.irp i, 0, 1, 2, 3, 4, 5, 6, 7
+    FMA.f32 r{8 * (\m >> 2) + \i}, r{8 * (\m >> 2) + \i}, r43, 0x0.neg
+.endr
+.endif
+.irp r, 0, 1, 2, 3
+.irp h, 0, 1
+    FMA.f32 r{8 * (\m >> 2) + 2 * \r + \h}, r{32 + 2 * (\m % 4) + \h}, r{\b + \r}, r{8 * (\m >> 2) + 2 * \r + \h}
+.endr
+.endr
+.endm
+
+; ---- the lane's place --------------------------------------------------------------------------
+    LSHIFT_AND.i32 r48, r60, 0x1f1e1d1c.b00, 0xFFFFFFFF
+    RSHIFT_AND.i32 r63, r48, 0x1f1e1d1c.b00, 0xFFFFFFFF   ; L
+    LSHIFT_AND.i32 r49, r63, 0x1f1e1d1c.b33, 0xFFFFFFFF
+    RSHIFT_AND.i32 r49, r49, 0x1f1e1d1c.b33, 0xFFFFFFFF   ; h
+    RSHIFT_AND.i32 r50, r63, 0x3020100.b11, 0xFFFFFFFF    ; s
+    LSHIFT_AND.i32 r51, r60, 0x17161514.b33, 0xFFFFFFFF
+    RSHIFT_AND.i32 r51, r51, 0x1b1a1918.b33, 0xFFFFFFFF   ; p
+    RSHIFT_AND.i32 r52, r60, 0xb0a0908.b11, 0xFFFFFFFF
+    IADD.u32 r52, r52, job.w1                              ; j
+    LSHIFT_AND.i32 r56, r52, 0x1f1e1d1c.b00, 0xFFFFFFFF
+    RSHIFT_AND.i32 r56, r56, 0x13121110.b00, 0xFFFFFFFF   ; the key head << 12
+    LSHIFT_OR.i32 r56, r50, 0x7060504.b00, r56             ; + 16 s
+    LSHIFT_AND.i32 r57, r52, 0xb0a0908.b33, 0xFFFFFFFF    ; j << 11
+    LSHIFT_OR.i32 r57, r51, 0x7060504.b22, r57             ; + 16 (4 p + 2 h)
+    LSHIFT_OR.i32 r57, r49, 0x7060504.b11, r57
+    LSHIFT_OR.i32 r59, r50, 0x3020100.b22, r57             ; + 4 s
+    LSHIFT_AND.i32 r58, r52, 0xb0a0908.b00, 0xFFFFFFFF    ; j << 8
+    MOV.i32 r62, job.w0
+    ; the state: 64 KiB j + 16 KiB (p >> 3) + 2 KiB s + 16 (p mod 8) + 8 h
+    LSHIFT_AND.i32 r54, r52, 0x13121110.b00, 0xFFFFFFFF
+    RSHIFT_AND.i32 r53, r51, 0x3020100.b33, 0xFFFFFFFF
+    LSHIFT_OR.i32 r54, r53, 0xF0E0D0C.b22, r54
+    LSHIFT_OR.i32 r54, r50, 0xb0a0908.b33, r54
+    LSHIFT_AND.i32 r53, r51, 0x1f1e1d1c.b11, 0xFFFFFFFF
+    RSHIFT_AND.i32 r53, r53, 0x1b1a1918.b11, 0xFFFFFFFF
+    IADD.u32 r54, r54, r53
+    LSHIFT_OR.i32 r54, r49, 0x3020100.b33, r54
+    SHADDX.u64 [r60:r61], sin, [r54:r55].w0, shift:0x0
+.irp r, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    LOAD.i64.unsigned.slot2 @r{2 * \r}:r{2 * \r + 1}, [r60:r61], offset:{128 * \r}
+.endr
+    NOP.wait2
+    NOP.reconverge
+
+; ---- four tokens -------------------------------------------------------------------------------
+group:
+    SHADDX.u64 [r60:r61], kq, [r56:r57].w0, shift:0x0
+    CHAINS 32, 0                                           ; x
+    ADDUP 32
+    SHADDX.u64 [r60:r61], num, [r58:r59].w0, shift:0x0
+    LOAD.i128.unsigned.slot0 @r40:r41:r42:r43, [r60:r61], offset:0
+    LOAD.i128.unsigned.slot0 @r44:r45:r46:r47, [r60:r61], offset:16
+    MOV.i32 r60, r57
+    SHADDX.u64 [r60:r61], vin, [r60:r61].w0, shift:0x0
+    LOAD.i128.unsigned.slot0 @r48:r49:r50:r51, [r60:r61], offset:0
+    LOAD.i128.unsigned.slot0.wait0 @r52:r53:r54:r55, [r60:r61], offset:16
+.irp t, 0, 1, 2, 3
+.irp h, 0, 1
+    FMA.f32 r{32 + 2 * \t + \h}, r{32 + 2 * \t + \h}.neg, r{40 + \t}, r{48 + 4 * \h + \t}
+.endr
+.endr
+    SHADDX.u64 [r60:r61], num, [r58:r59].w0, shift:0x0
+    LOAD.i128.unsigned.slot0 @r48:r49:r50:r51, [r60:r61], offset:32
+    LOAD.i64.unsigned.slot0.wait0 @r52:r53, [r60:r61], offset:48
+.irp h, 0, 1
+    FMA.f32 r{32 + \h}, r{32 + \h}, r44, 0x0.neg           ; delta 1
+.endr
+.irp h, 0, 1
+    FMA.f32 r{34 + \h}, r{32 + \h}.neg, r48, r{34 + \h}
+.endr
+.irp h, 0, 1
+    FMA.f32 r{36 + \h}, r{32 + \h}.neg, r49, r{36 + \h}
+.endr
+.irp h, 0, 1
+    FMA.f32 r{38 + \h}, r{32 + \h}.neg, r50, r{38 + \h}
+.endr
+.irp h, 0, 1
+    FMA.f32 r{34 + \h}, r{34 + \h}, r45, 0x0.neg           ; delta 2
+.endr
+.irp h, 0, 1
+    FMA.f32 r{36 + \h}, r{34 + \h}.neg, r51, r{36 + \h}
+.endr
+.irp h, 0, 1
+    FMA.f32 r{38 + \h}, r{34 + \h}.neg, r52, r{38 + \h}
+.endr
+.irp h, 0, 1
+    FMA.f32 r{36 + \h}, r{36 + \h}, r46, 0x0.neg           ; delta 3
+.endr
+.irp h, 0, 1
+    FMA.f32 r{38 + \h}, r{36 + \h}.neg, r53, r{38 + \h}
+.endr
+.irp h, 0, 1
+    FMA.f32 r{38 + \h}, r{38 + \h}, r47, 0x0.neg           ; delta 4
+.endr
+    SHADDX.u64.wait2 [r60:r61], kq, [r56:r57].w0, shift:0x0 ; the last group's store has read r40
+    CHAINS 40, 2048                                        ; y
+    ADDUP 40
+    ; o of the lane's token (s mod 4: bits 1 and 2 of L) and column (bit 3)
+    LSHIFT_AND.i32 r54, r63, 0x1f1e1d1c.b00, 0xFFFFFFFF   ; bit 3 on top
+    LSHIFT_AND.i32 r55, r63, 0x1f1e1d1c.b11, 0xFFFFFFFF   ; bit 2
+.irp t, 0, 1, 2, 3
+    CSEL.u32.gt r{48 + \t}, r54, 0x7FFFFFFF, r{41 + 2 * \t}, r{40 + 2 * \t}
+.endr
+    CSEL.u32.gt r48, r55, 0x7FFFFFFF, r50, r48
+    CSEL.u32.gt r49, r55, 0x7FFFFFFF, r51, r49
+    LSHIFT_AND.i32 r52, r63, 0x1f1e1d1c.b22, 0xFFFFFFFF   ; bit 1
+    CSEL.u32.gt r40, r52, 0x7FFFFFFF, r49, r48             ; y of the token and column
+.irp i, 0, 1, 2, 3
+    CSEL.u32.gt r{44 + \i}, r54, 0x7FFFFFFF, r{33 + 2 * \i}, r{32 + 2 * \i}
+.endr
+    RSHIFT_AND.i32 r55, r55, 0x1f1e1d1c.b22, 0xFFFFFFFF   ; bits 2 and 1 of L: s mod 4
+    RSHIFT_AND.i32 r53, r52, 0x1f1e1d1c.b33, 0xFFFFFFFF
+    RSHIFT_AND.i32 r55, r55, 0x3020100.b11, 0xFFFFFFFF
+    LSHIFT_OR.i32 r55, r55, 0x3020100.b11, r53
+    LSHIFT_OR.i32 r54, r55, 0x7060504.b11, r58             ; the numbers' offset + 32 t
+    SHADDX.u64 [r60:r61], num, [r54:r55].w0, shift:0x0
+    LOAD.i128.unsigned.slot0 @r48:r49:r50:r51, [r60:r61], offset:128
+    LOAD.i32.unsigned.slot0.wait0 @r52, [r60:r61], offset:144
+    FMA.f32 r40, r40, r52, 0x0.neg
+.irp i, 0, 1, 2, 3
+    FMA.f32 r40, r{44 + \i}, r{48 + \i}, r40
+.endr
+    MOV.i32 r60, r59
+    SHADDX.u64 [r60:r61], oout, [r60:r61].w0, shift:0x0
+    STORE.i32.slot2 @r40, [r60:r61], offset:0
+    ; the state
+    SHADDX.u64 [r60:r61], num, [r58:r59].w0, shift:0x0
+    LOAD.i128.unsigned.slot0.wait02 @r40:r41:r42:r43, [r60:r61], offset:64
+.irp i, 0, 1, 2
+.irp h, 0, 1
+    FMA.f32 r{32 + 2 * \i + \h}, r{32 + 2 * \i + \h}, r{40 + \i}, 0x0.neg
+.endr
+.endr
+    SHADDX.u64 [r60:r61], kq, [r56:r57].w0, shift:0x0
+    LOAD.i128.unsigned.slot0 @r48:r49:r50:r51, [r60:r61], offset:0
+    LOAD.i128.unsigned.slot1.wait0 @r52:r53:r54:r55, [r60:r61], offset:512
+.irp n, 0, 2, 4, 6, 8, 10, 12
+    UPDATE 48, \n
+    LOAD.i128.unsigned.slot0.wait1 @r48:r49:r50:r51, [r60:r61], offset:{128 * ((\n + 2) >> 2) + 512 * ((\n + 2) % 4)}
+    UPDATE 52, {\n + 1}
+    LOAD.i128.unsigned.slot1.wait0 @r52:r53:r54:r55, [r60:r61], offset:{128 * ((\n + 3) >> 2) + 512 * ((\n + 3) % 4)}
+.endr
+    UPDATE 48, 14
+    NOP.wait1
+    UPDATE 52, 15
+    IADD_IMM.i32 r56, r56, #65536
+    IADD_IMM.i32 r57, r57, #65536
+    IADD_IMM.i32 r59, r59, #65536
+    IADD_IMM.i32 r58, r58, #8192
+    IADD_IMM.i32 r62, r62, #0xFFFFFFFF
+    BRANCHZ.reconverge r62, offset:group
+
+; ---- the state after the pass: the lane's place again from the offsets --------------------------
+    LSHIFT_AND.i32 r49, r63, 0x1f1e1d1c.b33, 0xFFFFFFFF
+    RSHIFT_AND.i32 r49, r49, 0x1f1e1d1c.b33, 0xFFFFFFFF   ; h
+    RSHIFT_AND.i32 r50, r63, 0x3020100.b11, 0xFFFFFFFF    ; s
+    LSHIFT_AND.i32 r51, r57, 0x17161514.b11, 0xFFFFFFFF
+    RSHIFT_AND.i32 r51, r51, 0x1b1a1918.b33, 0xFFFFFFFF   ; p: bits 6 .. 10 of v's offset
+    LSHIFT_AND.i32 r52, r57, 0x13121110.b00, 0xFFFFFFFF
+    RSHIFT_AND.i32 r52, r52, 0x1b1a1918.b33, 0xFFFFFFFF   ; j: bits 11 .. 15
+    LSHIFT_AND.i32 r54, r52, 0x13121110.b00, 0xFFFFFFFF
+    RSHIFT_AND.i32 r53, r51, 0x3020100.b33, 0xFFFFFFFF
+    LSHIFT_OR.i32 r54, r53, 0xF0E0D0C.b22, r54
+    LSHIFT_OR.i32 r54, r50, 0xb0a0908.b33, r54
+    LSHIFT_AND.i32 r53, r51, 0x1f1e1d1c.b11, 0xFFFFFFFF
+    RSHIFT_AND.i32 r53, r53, 0x1b1a1918.b11, 0xFFFFFFFF
+    IADD.u32 r54, r54, r53
+    LSHIFT_OR.i32 r54, r49, 0x3020100.b33, r54
+    SHADDX.u64 [r60:r61], sout, [r54:r55].w0, shift:0x0
+.irp r, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14
+    STORE.i64.slot0 @r{2 * \r}:r{2 * \r + 1}, [r60:r61], offset:{128 * \r}
+.endr
+    STORE.i64.slot0.end @r30:r31, [r60:r61], offset:1920

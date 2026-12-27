@@ -212,6 +212,9 @@
         .equ GS_GROUP_NUM,      64
         .equ GS_STREAM_NUM,     68
         .equ GS_CSG_FEATURES,   72
+        .equ EVT_GN,            0x900           // in the event page: the times of gxdn.s's
+                                                // jobs, 256 bytes; before them gxdirect.s's,
+                                                // behind them gxattn.s's
         .equ EVT_SYNC,          0xC00           // in the event page: the sync objects
         .equ EVT_NSYNC,         16              // (u32 value, u32 error) of the last
         .equ EVT_SYNC_LOG,      6               // jobs, one a job, 64 bytes apart

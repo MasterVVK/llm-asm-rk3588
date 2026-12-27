@@ -34,11 +34,15 @@
         .text
         .global wv_begin, wv_layer, wv_in, wv_out, wv_chunk
         .global wv_take, wv_took, wv_fail, wv_help, wv_ready
-        .global wv_opt, wv_np, wv_cur, wv_hopt
+        .global wv_span_rows, wv_sumx, wv_base
+        .global wv_opt, wv_np, wv_cur, wv_hopt, wv_auto, wv_choose
 
         .equ WV_B,      32                      // pairs of a group (moe.s: MO_B)
         .equ WV_K,      64                      // the experts' order: by pairs / 8
         .equ WV_FEW,    8                       // pairs of a group for wv_help
+        .ifndef WV_KINDS
+        .equ WV_KINDS,  4                       // WV_SPAN: a layer in four is one of
+        .endif                                  // attention (a power of two)
         // a part
         .equ WP_JOB,    0                       // the GPU's job (gd_wjob)
         .equ WP_LAYER,  GDJ_SZ                  // the layer + 1, 0: nothing to wait for
@@ -51,12 +55,17 @@
         .equ WP_NBAD,   (WP_LAYER + 56)         // groups that it failed to do
         .equ WP_PAIRS,  (WP_LAYER + 64)         // the lists: t << 4 | j; first pair
         .equ WP_GRP,    (WP_LAYER + 72)         // u32, pairs u16, expert u16
+        .equ WP_BLK,    (WP_LAYER + 80)         // u32: the blocks of 8 slots of the
+                                                // groups before each, of all
+        .equ WP_T0,     (WP_LAYER + 88)         // when the lists were there
+        .equ WP_NG,     (WP_LAYER + 96)         // all its groups
+        .equ WP_SUM,    (WP_LAYER + 104)        // 1: the GPU made the sums (gd_sa)
         .equ WP_ENDS,   (GDJ_SZ + 128)          // u16 the first group left, u16 the
                                                 // end, u32 the job's number
         .equ WP_LEFT,   (WP_ENDS + 64)          // u32
         .equ WP_BADG,   (WP_LEFT + 64)
         .equ WP_SZ,     (WP_BADG + 8 * WV_BAD)
-        .if     (WP_SZ & 63) != 0 || WP_GRP + 8 > WP_ENDS
+        .if     (WP_SZ & 63) != 0 || WP_SUM + 8 > WP_ENDS
         .error  "wave.s: a part"
         .endif
 
@@ -74,6 +83,61 @@
         cmp     \b, #NPU_MIN_B
         csel    \b, \b, xzr, hs
         .endm
+
+// WV_SPAN d, part, layer, t: d = where the time is kept from a part's lists in a
+// layer to the pass of the next one that needs their outputs (wv_in): by the
+// part and the layer modulo WV_KINDS
+        .macro  WV_SPAN d, part, layer, t
+        ADR_L   \d, wv_parts
+        sub     \d, \part, \d
+        mov     \t, #WP_SZ
+        udiv    \t, \d, \t
+        ADR_L   \d, wv_span
+        add     \d, \d, \t, lsl #5
+        .if     WV_KINDS > 1
+        and     \t, \layer, #(WV_KINDS - 1)
+        add     \d, \d, \t, lsl #3
+        .endif
+        .endm
+
+// WV_ROWX a, t, u: a = from a row of buf_mbx to the same token's in a (rows of the
+// run from its first token on: gd_sa, gd_sb), bytes
+        .macro  WV_ROWX a, t, u
+        ADR_L   \t, g_ctx
+        ldr     \u, [\t, #CTX_BUF_MBX]
+        sub     \a, \a, \u
+        ldr     \t, [\t, #CTX_DIM]
+        ADR_L   \u, wv_start
+        ldr     \u, [\u]
+        mul     \t, \t, \u
+        sub     \a, \a, \t, lsl #2
+        .endm
+
+// void wv_choose(uint64 tokens x11): with --wave auto the order of the prompt's
+// passes by the tokens to run. Measured on RK3588: up to 900 of them the passes one
+// after the other, with DeltaNet on the threads, are the fastest; from 1100 on
+// passes that overlap (flow.s), with DeltaNet's steps on the GPU (gxdn.s). Keeps all
+// but x9, x10, x12, x13.
+        .ifndef WV_LONG
+        .equ WV_LONG,           1000
+        .endif
+wv_choose:
+        ADR_L   x9, wv_auto
+        ldr     x9, [x9]
+        cbz     x9, 9f
+        ADR_L   x9, fl_most                     // (1 for good where flow.s has no
+        ADR_L   x10, wv_most                    // threads: fl_init)
+        ldr     x12, [x10]
+        cbnz    x12, 1f
+        ldr     x12, [x9]
+        str     x12, [x10]
+1:      cmp     x11, #WV_LONG
+        cset    x13, hs
+        csinc   x12, x12, xzr, hs
+        str     x12, [x9]
+        ADR_L   x9, gn_opt
+        str     x13, [x9]
+9:      ret
 
 // void wv_begin(uint64 start x0, uint64 end x1, uint64 cut x2, const uint64
 // *sizes x3): a prompt's passes over the tokens start .. end - 1 begin: those
@@ -138,6 +202,11 @@ wv_begin:
 4:      str     x1, [x13, x12, lsl #3]
         ADR_L   x9, wv_start
         str     x0, [x9]
+        ADR_L   x9, wv_span                     // (nothing known of this prompt's)
+        mov     x14, #(4 * WV_G)
+41:     str     xzr, [x9], #8
+        subs    x14, x14, #1
+        b.ne    41b
         ADR_L   x9, gd_rows                     // each one's rows of gd_y, by its
         ldr     x4, [x9]                        // tokens
         ADR_L   x14, wv_parts
@@ -164,6 +233,10 @@ wv_begin:
         add     x8, x15, x7, lsl #2
         lsr     x7, x7, #5                      // (WV_B)
         add     x7, x7, x5, lsl #9              // (MOE_MAX_EXP)
+        ADR_L   x9, wv_blk
+        add     x9, x9, x7, lsl #2
+        add     x9, x9, x5, lsl #2
+        str     x9, [x14, #WP_BLK]
         add     x7, x16, x7, lsl #3
         stp     x8, x7, [x14, #WP_PAIRS]
         add     x14, x14, #WP_SZ
@@ -184,6 +257,8 @@ wv_layer:
         ADR_L   x9, wv_cur
         ldr     x10, [x9]
         stp     xzr, x10, [x9]
+        ADR_L   x9, wv_basex
+        str     xzr, [x9]
         ADR_L   x9, wv_np
         ldr     x9, [x9]
         cbz     x9, 9f
@@ -205,6 +280,13 @@ wv_layer:
 8:      ldp     x29, x30, [sp], #32             // threads read mo_st, which is this
         ADR_L   x9, wv_cur                      // layer's while its parts run
         str     x0, [x9]
+        cbz     x0, 9f
+        ADR_L   x9, gd_sb                       // the GPU may make the sums: what
+        ldr     x9, [x9]                        // they begin with is for it too
+        cbz     x9, 9f                          // (q35_shadd_item)
+        WV_ROWX x9, x10, x11
+        ADR_L   x10, wv_basex
+        str     x9, [x10]
 9:      ret
 
 // void wv_in(uint64 pos x0): the pass from token pos begins, all that it needs
@@ -213,7 +295,7 @@ wv_layer:
 wv_in:
         ADR_L   x9, wv_cur
         ldr     x9, [x9, #8]
-        cbz     x9, 9f
+        cbz     x9, 91f
         ADR_L   x9, wv_np
         ldr     x9, [x9]
         ADR_L   x10, wv_pos
@@ -225,16 +307,31 @@ wv_in:
         add     x12, x12, x13
         subs    x9, x9, #1
         b.ne    1b
-9:      ret
+        ret                                     // (one of the part's others)
+91:     ADR_L   x9, wv_sumx
+        str     xzr, [x9]
+        ret
 2:      stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         mov     x19, x12
+        ADR_L   x9, wv_sumx
+        str     xzr, [x9]
 3:      bl      wv_chunk                        // (a list still to make)
         cbnz    x0, 3b
         ldr     x0, [x19, #WP_LAYER]
         cbz     x0, 8f
         sub     x0, x0, #1
+        WV_SPAN x9, x19, x0, x10
+        ldr     x10, [x19, #WP_T0]              // how long its lists were there: half
+        mrs     x11, cntvct_el0                 // of what it was, half of this time
+        sub     x11, x11, x10
+        ldr     x10, [x9]
+        cmp     x10, #0
+        csel    x10, x10, x11, ne
+        add     x10, x10, x11
+        lsr     x10, x10, #1
+        str     x10, [x9]
         bl      mo_open
         ADR_L   x9, wv_now
         str     x19, [x9]
@@ -263,8 +360,17 @@ wv_in:
         cbz     x1, 6f
         ADR_L   x0, wv_bad_item
         bl      tp_for
-6:      ADR_L   x0, wv_acc_item
-        ldr     x1, [x19, #WP_N]
+6:      ldr     x9, [x19, #WP_SUM]              // the sums: the GPU has them, or
+        cbz     x9, 61f                         // the threads make them
+        ADR_L   x9, gd_sa
+        ldr     x9, [x9]
+        WV_ROWX x9, x10, x11
+        ADR_L   x10, wv_sumx
+        str     x9, [x10]
+        ADR_L   x0, wv_seen_item
+        b       62f
+61:     ADR_L   x0, wv_acc_item
+62:     ldr     x1, [x19, #WP_N]
         bl      tp_for
         ldp     x9, x10, [x19, #WP_ROW]         // its rows of buf_my have their
         ADR_L   x11, g_ctx                      // own values again
@@ -319,7 +425,8 @@ wv_item:
 // left, one each, 0: there was none for them. While the NPU has a matmul and
 // they have nothing else to do (npu.s: npu_mm_end): of the oldest job that has
 // any, those of its end, if they are small (WV_FEW): soon done, and a block of
-// the GPU's for a pair or two.
+// the GPU's for a pair or two. With wv_hopt 2 only of a job that the GPU would not
+// end in time (wv_late).
 wv_help:
         ADR_L   x9, wv_hopt
         ldr     x9, [x9]
@@ -327,6 +434,8 @@ wv_help:
         ldr     x10, [x10]
         cbz     x9, 9f
         cbz     x10, 9f
+        cmp     x9, #2
+        b.eq    wv_late
         ADR_L   x11, wv_parts
         mov     x12, #0                         // the part
         mov     x13, #0                         // its job's number
@@ -353,6 +462,7 @@ wv_help:
         subs    x10, x10, #1
         b.ne    1b
         cbz     x12, 9f
+wv_help1:                                       // (x12: the part)
         stp     x29, x30, [sp, #-16]!
         ADR_L   x9, wv_now
         str     x12, [x9]
@@ -366,6 +476,61 @@ wv_help:
         mov     x0, #1
         ldp     x29, x30, [sp], #16
         ret
+9:      mov     x0, #0
+        ret
+
+// wv_help with wv_hopt 2: when will the GPU be done with each job, as fast as it
+// was with the last batches (gd_eta), and when does a pass need it, as long
+// after its lists as in the layers before (WV_SPAN)? The oldest that would be late
+// and has small groups at its end gets the threads' help; all the others are left
+// to the GPU, which is the slower the more the threads read beside it. Before a
+// layer of this kind was seen nothing is late.
+wv_late:
+        stp     x29, x30, [sp, #-16]!
+        bl      gd_eta
+        ldp     x29, x30, [sp], #16
+        mov     x11, x0                         // the end of what it has
+        mov     x14, x1                         // ticks a block
+        ADR_L   x15, wv_head
+        ldr     x15, [x15]
+        ADR_L   x16, wv_tail
+        ldr     x16, [x16]
+1:      cmp     x15, x16
+        b.hs    9f
+        ADR_L   x9, wv_ring
+        and     x12, x15, #(2 * WV_G - 1)
+        ldr     x12, [x9, x12, lsl #3]
+        add     x9, x12, #WP_ENDS
+        ldar    x0, [x9]
+        lsr     x9, x0, #32
+        cmp     w9, w15                         // (done, and the part has a new job)
+        b.ne    3f
+        and     x1, x0, #0xFFFF
+        ubfx    x2, x0, #16, #16
+        cmp     x1, x2
+        b.hs    3f
+        ldr     x9, [x12, #WP_BLK]
+        ldr     w3, [x9, x1, lsl #2]
+        ldr     w4, [x9, x2, lsl #2]
+        sub     x3, x4, x3                      // its blocks left
+        madd    x11, x3, x14, x11               // their end
+        ldr     x0, [x12, #WP_LAYER]
+        cbz     x0, 3f
+        sub     x0, x0, #1
+        WV_SPAN x9, x12, x0, x3
+        ldr     x9, [x9]
+        cbz     x9, 3f
+        ldr     x3, [x12, #WP_T0]
+        add     x3, x3, x9
+        cmp     x11, x3
+        b.ls    3f                              // (in time)
+        ldr     x9, [x12, #WP_GRP]
+        add     x9, x9, x2, lsl #3
+        ldrh    w9, [x9, #-4]                   // the last one's pairs
+        cmp     w9, #WV_FEW
+        b.ls    wv_help1
+3:      add     x15, x15, #1
+        b       1b
 9:      mov     x0, #0
         ret
 
@@ -420,6 +585,55 @@ wv_acc_item:
         ldr     x9, [x9, #WP_ROW]
         add     x0, x0, x9
         b       moe_acc_item
+
+// void wv_seen_item(uint64 i x0): the part's token i, whose sum the GPU wrote: its
+// row out of the caches
+wv_seen_item:
+        ADR_L   x9, wv_now
+        ldr     x9, [x9]
+        ldr     x9, [x9, #WP_ROW]
+        ADR_L   x10, wv_start
+        ldr     x10, [x10]
+        sub     x9, x9, x10
+        add     x0, x0, x9
+        ADR_L   x9, g_ctx
+        ldr     x1, [x9, #CTX_DIM]
+        lsl     x1, x1, #2
+        ADR_L   x9, gd_sa
+        ldr     x9, [x9]
+        madd    x0, x0, x1, x9
+        b       gpu_cache_inval
+
+// uint64 wv_span_rows(const part *p x0) -> x0: its first token in the run, x1: its
+// tokens. Leaf, x9.
+wv_span_rows:
+        ldp     x9, x1, [x0, #WP_ROW]
+        ADR_L   x0, wv_start
+        ldr     x0, [x0]
+        sub     x0, x9, x0
+        ret
+
+// void wv_base(const float *row x0): q35_shadd_item wrote the shared expert's part
+// of a token's sum into its row of buf_mbx: where the GPU may make the sums, into
+// its row there too, and out of the caches. Leaf, x0, x9-x12, v0-v3.
+wv_base:
+        ADR_L   x9, wv_basex
+        ldr     x9, [x9]
+        cbz     x9, 9f
+        add     x9, x0, x9
+        ADR_L   x10, g_ctx
+        ldr     x10, [x10, #CTX_DIM]
+        add     x10, x0, x10, lsl #2
+1:      ldp     q0, q1, [x0], #32
+        ldp     q2, q3, [x0], #32
+        stp     q0, q1, [x9]
+        stp     q2, q3, [x9, #32]
+        dc      cvac, x9
+        add     x9, x9, #64
+        cmp     x0, x10
+        b.lo    1b
+        dsb     sy
+9:      ret
 
 // uint64 wv_ready(uint64 pos x0) -> x0: 0 when wv_in would wait at a pass from
 // token pos on: a part begins there whose experts of the layer before still run.
@@ -626,7 +840,19 @@ wv_build:
 13:     add     x0, x0, #1
         cmp     x0, x10
         b.lo    11b
-
+        ldr     x1, [x19, #WP_BLK]              // the blocks before each, for wv_late
+        mov     w2, #0
+        mov     x0, #0
+15:     str     w2, [x1, x0, lsl #2]
+        cmp     w0, w21
+        b.hs    16f
+        ldr     x3, [x20, x0, lsl #3]
+        ubfx    x3, x3, #32, #16
+        add     w3, w3, #7
+        add     w2, w2, w3, lsr #3
+        add     x0, x0, #1
+        b       15b
+16:
         ldr     x0, [x19, #WP_LAYER]            // where its rows are
         sub     x0, x0, #1
         bl      mo_open
@@ -657,6 +883,27 @@ wv_build:
         ldr     x9, [x19, #WP_Y0]
         str     x9, [x19, #WP_YN]
         str     w21, [x19, #WP_LEFT]
+        stp     x21, xzr, [x19, #WP_NG]
+        ADR_L   x9, gd_sl                       // the weights of its choices, for
+        ldr     x9, [x9]                        // the GPU's sums (the rows of the
+        cbz     x9, 18f                         // outputs: gd_fill)
+        ldp     x10, x11, [x19, #WP_ROW]
+        ADR_L   x12, g_ctx
+        ldr     x13, [x12, #CTX_MAX_SEQ]
+        add     x13, x13, x10
+        ldr     x12, [x12, #CTX_BUF_MSEL]
+        add     x12, x12, x13, lsl #6
+        ADR_L   x13, wv_start
+        ldr     x13, [x13]
+        sub     x10, x10, x13
+        add     x9, x9, x10, lsl #6
+17:     ldp     q0, q1, [x12], #64
+        stp     q0, q1, [x9, #32]
+        add     x9, x9, #64
+        subs    x11, x11, #1
+        b.ne    17b
+18:     mrs     x9, cntvct_el0
+        str     x9, [x19, #WP_T0]
         ADR_L   x9, wv_tail
         ldr     x10, [x9]
         lsl     x11, x10, #32                   // the job's number
@@ -681,8 +928,9 @@ wv_build:
 // uint64 wv_take(uint64 *groups x0, uint64 blocks x1) -> x0: how many groups it
 // took for the GPU's thread, the only one that may ask, 0: none; x1: their pairs,
 // x2: their blocks of 8 slots, as many as fit into `blocks` and the part's rows of
-// gd_y, x3: the first of these, x4: the part's job. Of the oldest part that has
-// some. Leaf, x5-x17.
+// gd_y, x3: the first of these, x4: the part's job, x5: the part, if these are the
+// last of its groups and the GPU had all the others, and there is a kernel for the
+// sums, or 0. Of the oldest part that has some. Leaf, x5-x17.
 wv_take:
 1:      ADR_L   x5, wv_head
         ldr     x6, [x5]
@@ -742,6 +990,12 @@ wv_take:
         cmp     x10, x14
         b.lo    4b
         mov     x0, x15
+        ADR_L   x5, gd_sa
+        ldr     x5, [x5]
+        ldr     x6, [x4, #WP_NG]
+        cmp     x14, x6                         // (the end was never moved)
+        ccmp    x5, #0, #4, eq
+        csel    x5, x4, xzr, ne
         ret
 7:      add     x6, x6, #1                      // nothing left of it
         str     x6, [x5]
@@ -752,10 +1006,14 @@ wv_take:
         .error  "wv_take: a part"
         .endif
 
-// void wv_took(part *p x0, uint64 groups x1): so many of wv_take's are done, their
-// outputs where gd_src says. Leaf, x9.
+// void wv_took(part *p x0, uint64 groups x1, uint64 sum x2): so many of wv_take's
+// are done, their outputs where gd_src says; sum != 0: and all of the part's sums in
+// gd_sa. Leaf, x9.
 wv_took:
-        neg     w9, w1
+        cbz     x2, 1f
+        mov     x9, #1
+        str     x9, [x0, #WP_SUM]
+1:      neg     w9, w1
         add     x0, x0, #WP_LEFT
         staddl  w9, [x0]
         ret
@@ -773,6 +1031,7 @@ wv_fail:
         b.ne    1b
         str     x3, [x0, #WP_NBAD]
         mov     x1, x2
+        mov     x2, #0
         b       wv_took
 
         .bss
@@ -785,11 +1044,18 @@ wv_now: .skip   8                               // the part of wv_item
 wv_todo: .skip  16                              // 1: a part's rows to quantize, 2: its
                                                 // list to make; the part
 wv_opt: .skip   8                               // --wave
-wv_hopt: .skip  8                               // 1: wv_help
+wv_hopt: .skip  8                               // 1: wv_help, 2: of late jobs alone
+wv_auto: .skip  8                               // 1: --wave auto
+wv_most: .skip  8                               // fl_most as fl_init left it
+wv_span: .skip  8 * 4 * WV_G                    // WV_SPAN: ticks, 0: not known yet
 wv_np:  .skip   8                               // the prompt's parts, 0: none
 wv_cur: .skip   16                              // 1: the layer's experts in parts, those
                                                 // of the layer before it
 wv_start: .skip 8                               // the prompt's first token
+wv_sumx: .skip  8                               // from a row of buf_mbx to where the sum
+                                                // of the part at its next layer is
+wv_basex: .skip 8                               // != 0: to where the GPU has what the
+                                                // layer's sums begin with
 wv_pos: .skip   8 * (WV_G + 1)                  // the parts' first tokens, the end
 wv_cnt: .skip   4 * MOE_MAX_EXP
 wv_beg: .skip   4 * MOE_MAX_EXP
@@ -797,3 +1063,4 @@ wv_first: .skip 4 * WV_K
         .balign 64
 wv_pairs: .skip 4 * MOE_MAX_USED * RUN_MAX
 wv_grps: .skip  8 * (MOE_MAX_USED * RUN_MAX / WV_B + WV_G * MOE_MAX_EXP)
+wv_blk: .skip   4 * (MOE_MAX_USED * RUN_MAX / WV_B + WV_G * MOE_MAX_EXP + WV_G)

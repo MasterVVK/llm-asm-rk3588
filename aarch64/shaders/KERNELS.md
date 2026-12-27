@@ -17,6 +17,7 @@ prompt attention's scores q · K with the bits of `ap_scores` and `ap_scores4`.
 `dnh` (§17) runs Gated DeltaNet's heads of a prompt pass with the bits of `dn_head_core`.
 `asc` and `avl` (§19) are the scores and the sums over V of its half-precision attention,
 with the bits of `ah_tiles` and `ah_vals`.
+`ysum` (§20) adds the experts' outputs of a token into its sum, with the bits of `moe_acc_item`.
 
 Terms: `K` is the input length of a matrix and `M` its number of rows. The
 gate/up matrix of an expert has `M = 2 * exp_dim` rows (the gate's first) of
@@ -1740,3 +1741,80 @@ the four cores at 1000 MHz.
   subnormals and signed zeros, every token with blocks of its own, against NumPy models of the CPU's
   steps with fused fp16 products, bit for bit; nothing written outside the outputs.
 - `scripts/valhall_mesa_check.py`: every instruction encoded as Mesa's assembler does.
+
+## 20. The sum over a token's experts (`ysum.vasm`)
+
+`dq4_dn` and `dq5_dn` leave the outputs of a batch's pairs in the outputs' area, a row of 2048
+fp32 values each, in the order of the groups. What the layer needs of them is one row a token:
+the shared expert's part plus the eight outputs times their weights. The threads make it in
+`moe_acc_item`, eight rows read from memory for one written. With `--wave` they have other work
+at that time, so the GPU does it: `sum[c] = fma(y[row(j)][c], w(j), sum[c])` for j = 0 .. 7 in
+turn, which are the CPU's operations in the CPU's order.
+
+- A warp does 64 values of a token, 32 warps a token (8 workgroups of 64). Every message is 256
+  bytes in one piece, a line for each quad (§18).
+- The list of a token is one line: the numbers of its eight rows, counted from 1, and the eight
+  weights. A job may have been cut into several batches; the rows' numbers are entered as each batch
+  is made up, and the sums are the last dispatch of the last one, after a flush of the caches between
+  the dispatches as between the others.
+- The sums go into rows of the GPU's own, and so do the values that they begin with. What the CPU has
+  stays as it was: if a batch fails, or the threads took one of the groups, they make the sums as before.
+- Cycles of a core for a warp, from the emulated instructions and lines: 56 for the load/store unit,
+  17.8 for the rest. That is 1,792 a token, or 0.45 µs of the four cores at 1000 MHz, if the memory
+  kept up with it; nine rows of 8 KiB read and one written are 82 KB a token.
+
+`scripts/valhall_ysum.py` runs it against a NumPy model of `moe_acc_item` with rows anywhere in the
+area: bit for bit, nothing written outside the sums.
+
+## 21. A DeltaNet layer's pass (`dnc.vasm`, `dnk.vasm`, `dnh4.vasm`, `dnn.vasm`)
+
+§17's kernel does the heads' recurrence token by token with the CPU's bits, 11.8 ms for a pass of
+256 tokens. These four do the whole step between the layer's two matmuls, from the fused projection's
+outputs to the input of O, as one job of four dispatches, each after a flush of the caches:
+
+| kernel | what | unit | cycles of a core (bound by) | a pass, 4 cores at 1 GHz |
+|---|---|---|---:|---:|
+| `dnc` | q, k, v: the convolution over a channel's last four tokens, silu | 128 channels, 4 tokens, half of them a warp | 186 (instructions) | 0.38 ms |
+| `dnk` | the norms of q and k, the 16 products between four tokens' k and q, the numbers below | a key head, 4 tokens | 504 (load/store) | 0.13 ms |
+| `dnh4` | the recurrence, four tokens at a time | 4 columns of a head, 4 tokens | 232 (load/store) | 3.80 ms |
+| `dnn` | the gated norm with z, fp16 | a head, 4 tokens | 390 (instructions) | 0.20 ms |
+
+The cycles are counted from the emulated instructions (`scripts/valhall_cost.py`), the times follow
+from them.
+
+**Four tokens at a time.** With S the state before the four, a column's deltas and outputs are
+
+```
+x_t = S^T k_t                                     for the four t at once
+d_t = b_t (v_t - D0_t x_t - sum(i < t) L_ti d_i)
+o_t = D0_t S^T q_t + sum(i <= t) C_it d_i
+S'  = D04 S + sum(i) D_i4 k_i d_i^T
+```
+
+where D_it is the product of the decays after token i up to t, L_ti = D_i(t-1) decay_t (k_i · k_t) and
+C_it = D_it (k_i · q_t). The numbers D, b, L and C come from `dnk`, 256 bytes a value head and four
+tokens. As in §17 a warp keeps its part of S in registers for the whole pass: lane 2 s + h the 16 rows of
+segment s of the columns C + 2 h and C + 2 h + 1. The products with the four k, and then with the four q,
+are made side by side, the update by four at once.
+
+**The order of the sums.** §17's chain runs through the 128 rows in turn, so its segments wait for each
+other. Here every segment is a chain of its own, and a tree adds up the eight; that is most of the gain
+(232 cycles for 4 columns and 4 tokens, §17's 89 for 2 columns and one). `dnk` and `dnn` add up 16
+chains of 8 rows. It is not the order of the CPU's NEON code, so the last bits differ from a run without
+the GPU, and the step runs here only where the results need not be those of the exact mode. `gxdnc.s` has
+the same steps in the kernels' order for the threads: a job that fails is made by them, and the bits stay.
+
+**Square root and quotient.** The CPU's `fsqrt` and `fdiv` round correctly, the GPU's `FRSQ` does not.
+`SQINV` (`dn.inc`) takes 1 / sqrt(x) from the bits by three Newton steps with fused multiply-adds, then the
+remainder s² - x once, and the same for the quotient c / s. For all 2^24 mantissas of x (both parities of
+the exponent) the root is the correctly rounded one, and so is the quotient for c = 1/sqrt(128); for c = 1
+the one mantissa of s that is all ones misses by an ulp and is mended by hand.
+
+**Memory.** `dnc`'s input is a copy of the projection's outputs by planes (8 channels, a line of 16 bytes a
+token), each with the lines of the three tokens before the pass in front. q and k lie as `dnh4` reads them,
+by messages: `[4 tokens][key head][k, q][token][4][8][4]`; v and o by columns, four tokens a line. The
+states go from job to job without the CPU.
+
+`scripts/valhall_dn7.py` runs the four one after the other over the same memory against a NumPy model, bit
+for bit with everything between them; with `--threads` it does so with `gxdnc.s`. `scripts/valhall_dnh4.py`
+is `dnh4` alone, also against the plain recurrence in fp64 (within 5.1e-7 of it).

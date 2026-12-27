@@ -1,0 +1,119 @@
+; SPDX-License-Identifier: MIT
+; dnc: the first of the four kernels of a DeltaNet layer's pass on the GPU (dnc, dnk, dnh4,
+; dnn; aarch64/shaders/KERNELS.md section 21): q, k and v from the fused projection's outputs,
+; the bits of dnb_conv4 (aarch64/q35.s): over each channel's last four tokens
+;   y_t = silu(w0 x_t-3 + w1 x_t-2 + w2 x_t-1 + w3 x_t)     (fmul, then three fmla)
+; q and k go where dnk takes them, v where dnh4 does.
+;
+; A lane does four channels of four tokens, a warp half a head's 128 channels.
+;
+; Launch:
+;   SPD   .regs 64, flush-to-zero mode 0 (word 0 = 0x00000018), preload r60 (word 1 = 0x1000)
+;   WG    64 x 1 x 1 (4 warps); 32 workgroups a group of four tokens
+;   FAU   u0 = the outputs' planes, fp16, 4160 bytes each: a line of 8 channels a token, first
+;              those of the three tokens before the pass at byte 16, its tokens' from byte 64
+;              on; the planes of q (16 a head), k, v, z
+;         u1 = the taps, f32 [16 channels][4 taps][16], 64 KiB x 2
+;         u2 = q and k, u11 = v: dnh4's u2 and u3
+;         u3 .. u10, u12 = the constants of gate.inc
+; Check: scripts/valhall_dn7.py runs it in the emulator against a NumPy model.
+
+.regs 64
+.preload r60
+.wg_size 64
+.memorder relaxed                       ; the outputs never alias the inputs
+.fau 0 planes the projection's outputs, fp16, 4160 bytes a plane
+.fau 1 taps f32 [16 channels][4 taps][16]
+.fau 2 kq q and k, 64 KiB a group
+.fau 3 ex w0 = 0x42AEAC50 (87.33654, -exp_lo), w1 = log2e
+.fau 4 ln2 w0 = ln2_hi, w1 = ln2_lo
+.fau 5 p65 w0 = c6, w1 = c5
+.fau 6 p43 w0 = c4, w1 = c3
+.fau 7 rcp w0 = 8/17, w1 = 24/17
+.fau 8 half w0 = 0.5
+.fau 9 big w1 = 2^100
+.fau 10 tiny w0 = 2^-100, w1 = 0x0D800000 (2^-100's bits)
+.fau 11 vout v, 64 KiB a group
+.fau 12 rfix w0 = 0x3FFFFFFF (2 - 2^-23), w1 = 0x3F000001 (its reciprocal, rounded)
+.meta wgs_per_group 32
+.include "gate.inc"
+.include "dn.inc"
+
+; registers
+;   r0-r15  the taps [tap][channel], then y [token][channel]     r16-r29 the 7 lines, fp16
+;   r32-r47 the sums [token][channel]     r48-r59 temporaries of GATE
+;   r60 the lane's number: group << 11 | head << 5 | the head's four channels
+;   r61 its number in the group     r62:r63 an address
+
+    BITS 61, 60, 0, 11
+    SHR 48, 61, 2
+    SHL 48, 48, 8
+    BITS 49, 61, 0, 2
+    SHLOR 48, 49, 4, 48
+    SHADDX.u64 [r62:r63], taps, [r48:r49].w0, shift:0x0
+.irp k, 0, 1, 2, 3
+    LOAD.i128.unsigned.slot0 @r{4 * \k}:r{4 * \k + 1}:r{4 * \k + 2}:r{4 * \k + 3}, [r62:r63], offset:{64 * \k}
+.endr
+    SHR 48, 61, 1                                          ; the plane: 4160 bytes
+    SHL 49, 48, 12
+    SHL 48, 48, 6
+    IADD.u32 r48, r48, r49
+    BITS 49, 61, 0, 1                                      ; 8 bytes for the odd fours
+    SHLOR 48, 49, 3, 48
+    SHR 49, 60, 11                                         ; the group's lines
+    SHL 49, 49, 6
+    IADD.u32 r48, r48, r49
+    SHADDX.u64 [r62:r63], planes, [r48:r49].w0, shift:0x0
+.irp l, 0, 1, 2, 3, 4, 5, 6
+    LOAD.i64.unsigned.slot0 @r{16 + 2 * \l}:r{17 + 2 * \l}, [r62:r63], offset:{16 + 16 * \l}
+.endr
+    NOP.wait0
+.irp k, 0, 1, 2, 3
+.irp t, 0, 1, 2, 3
+.irp n, 0, 1, 2, 3
+.if \k == 0
+    FMA.f32 r{32 + 4 * \t + \n}, r\n, r{16 + 2 * \t + (\n >> 1)}.h{\n & 1}, 0x0.neg
+.else
+    FMA.f32 r{32 + 4 * \t + \n}, r{4 * \k + \n}, r{16 + 2 * (\t + \k) + (\n >> 1)}.h{\n & 1}, r{32 + 4 * \t + \n}
+.endif
+.endr
+.endr
+.endr
+.irp i, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    GATE {32 + \i}, 48, 0
+    MOV.i32 r\i, r50
+.endr
+    SHR 48, 60, 11
+    SHL 48, 48, 16                                         ; 64 KiB a group
+    SHR 49, 61, 10
+    BRANCHZ.reconverge r49, offset:values
+    ; q (heads 0 .. 15 of the planes) at 2 KiB, k at 0 of the head's 4 KiB: token t at 512 t, the
+    ; rows by segments: 128 (four mod 4) + 16 (four >> 2)
+    BITS 49, 61, 5, 4
+    SHLOR 48, 49, 12, 48
+    BITS 49, 61, 9, 1
+    IADD_IMM.i32 r50, 0x0, #1
+    ISUB.u32 r49, r50, r49
+    SHLOR 48, 49, 11, 48
+    BITS 49, 61, 0, 2
+    SHLOR 48, 49, 7, 48
+    BITS 49, 61, 2, 3
+    SHLOR 48, 49, 4, 48
+    SHADDX.u64 [r62:r63], kq, [r48:r49].w0, shift:0x0
+.irp t, 0, 1, 2
+    STORE.i128.slot0 @r{4 * \t}:r{4 * \t + 1}:r{4 * \t + 2}:r{4 * \t + 3}, [r62:r63], offset:{512 * \t}
+.endr
+    STORE.i128.slot0.end @r12:r13:r14:r15, [r62:r63], offset:1536
+values:
+    BITS 49, 61, 0, 10                                     ; 16 bytes a channel
+    SHLOR 48, 49, 6, 48
+    SHADDX.u64 [r62:r63], vout, [r48:r49].w0, shift:0x0
+.irp n, 0, 1, 2, 3
+.irp t, 0, 1, 2, 3
+    MOV.i32 r{32 + 4 * \n + \t}, r{4 * \t + \n}
+.endr
+.endr
+.irp n, 0, 1, 2
+    STORE.i128.slot0 @r{32 + 4 * \n}:r{33 + 4 * \n}:r{34 + 4 * \n}:r{35 + 4 * \n}, [r62:r63], offset:{16 * \n}
+.endr
+    STORE.i128.slot0.end @r44:r45:r46:r47, [r62:r63], offset:48

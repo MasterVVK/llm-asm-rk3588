@@ -20,6 +20,7 @@ the CPU's (`../results/gpu.txt`, GPU windows 6 to 11).
 | `mvb.vasm` | BF16 weight rows x f32 activation rows with the bits of the CPU's `moe_dot4_a16` and `moe_dot4_bf16`: the router's logits, PLE's projections (`KERNELS.md` section 15); the CPU's bits on the board (GPU window 9); `gpux.s` runs it for both |
 | `aqk.vasm` | the prompt attention's scores q · K with the bits of the CPU's `ap_scores` and `ap_scores4`: a lane per FMA chain, the DOT4SUM adds as lane exchanges (`KERNELS.md` section 16); `-DXCH=rot16` builds the exchanges from whole-warp rotations only; on the board (GPU window 10) `aqk_d256` gave the CPU's bits at about 121 G FMA/s; `gpux.s` runs it for the prompt's attention |
 | `dnh.vasm` | Gated DeltaNet's heads over a prompt pass, the state in registers, with the bits of the CPU's `dn_head_core` before its gated norm (`KERNELS.md` section 17); `-DVARIANT=csel` (`dnh`) or `reload` (`dnh_rl`); the CPU's bits on the board (GPU window 11: 11.8 ms a pass of 256 tokens, 32 heads), half of the heads in the engine (`gxdnh.s`) |
+| `dnc.vasm`, `dnk.vasm`, `dnh4.vasm`, `dnn.vasm` | a DeltaNet layer's whole step between its two matmuls: convolution and silu, norms and products, the recurrence by four tokens, the gated norm (`KERNELS.md` section 21); `-DSIG=0`: silu for z (`dnn_silu`); what they share: `dn.inc`, `gate.inc` (the CPU's silu and sigmoid, also `swq8`'s) |
 | `common.vinc` | clock reads and the probe record (included by the probes) |
 | `shaders.txt` | the variants to build: name, source, `-D` options |
 | `build.sh` | builds every variant into `build/shaders/` |
@@ -39,8 +40,15 @@ python3 -I scripts/valhall_aqk.py --edge       # aqk against the CPU's steps, ed
 python3 -I scripts/valhall_aqk.py --cpu-check --as AS --ld LD [--run qemu-aarch64]   # those steps against transformer.s
 python3 -I scripts/valhall_dnh.py --tokens 13 --heads 1 --wgs 0 [--edge] [--variant reload]   # dnh against the CPU's steps
 python3 -I scripts/valhall_dnh.py --cpu-check --as AS --ld LD [--run qemu-aarch64]   # those steps against q35.s
+python3 -I scripts/valhall_dnh4.py            # dnh4 alone, also against the recurrence in fp64
+python3 -I scripts/valhall_dn7.py --groups 2   # dnc, dnk, dnh4, dnn one after the other
+python3 -I scripts/valhall_dn7.py --threads [qemu-aarch64] DNTTEST   # aarch64/gxdnc.s, the threads' versions
+python3 -I scripts/valhall_ysum.py             # ysum
 python3 -I scripts/valhall_mesa_check.py --mesa MESA --wheels WHEELS
 ```
+
+DNTTEST is `aarch64/dnttest.s` linked with the engine's objects, which `aarch64/build.sh` leaves out:
+assemble it like the others, then `ld -e dnt_test`.
 
 - `valhall_test.py` checks the encodings of all supported instruction forms
   (`tests/valhall_encodings.txt`), rejects 16 programs with known mistakes,
@@ -104,6 +112,10 @@ table below and in `NAME.meta`.
 | mvb_k2048 | 64 | 0x00000018 | 0x0280 (r55, r57) | 64x1x1, a workgroup per 4 work-list entries | u0 = out, u1 = tiles, u2 = x, u3 = x row stride, u4 = work list, u5 = M \| entries << 32 (`KERNELS.md` section 15) | B16T tiles (`64 K` bytes per 32 rows), f32 x rows, 32 floats out per entry |
 | aqk_d256, aqk_d256_r16 | 64 | 0x00000018 | 0x0280 (r55, r57) | 64x1x1, a workgroup per 4 work-list entries | u0 = out, u1 = Qmix, u2 = K', u3 = work list, u4 = S \| entries << 32, u5 = scale (`KERNELS.md` section 16) | Qmix (4 D floats per token and head group), K' rows (D floats), 32 scores out per entry |
 | dnh, dnh_rl | 64 | 0x00000018 | 0x0280 (r55, r57) | 64x1x1, 16 workgroups per value head | u0 = state out, u1 = state in, u2 = rows of buf_dnb, u3 = gates, u4 = o, u5 = T \| j0 << 32, u6 = 64 heads \| 8192 << 32, u7, u8 = lane thresholds (`KERNELS.md` section 17) | the state: 64 KiB per value head; rows 48 KiB per token; gates 16 bytes per token and head; o 16 KiB per token |
+| dnc | 64 | 0x00000018 | 0x1000 (r60) | 64x1x1, 32 workgroups per 4 tokens | u0 = planes of the projection's outputs, u1 = taps, u2 = q and k, u11 = v, u3-u10, u12 = `gate.inc`'s constants | 4160 bytes a plane: 16 of padding, 3 lines of history, the tokens' lines |
+| dnk | 64 | 0x00000018 | 0x1000 (r60) | 64x1x1, 4 workgroups per 4 tokens | u0 = q and k, u1 = gates, u2 = the numbers, u3 = seed, u4 = 0.5, u5 = 1/sqrt(128) and eps | gates 32 bytes, numbers 256 bytes per value head and 4 tokens |
+| dnh4 | 64 | 0x00000018 | 0x1000 (r60) | 64x1x1, 8 workgroups per value head | u0 = state out, u1 = state in, u2 = q and k, u3 = v, u4 = the numbers, u5 = o, u6 = fours of tokens \| j0 << 32 | q and k 4 KiB per key head and 4 tokens; v, o 2 KiB per value head and 4 tokens |
+| dnn, dnn_silu | 64 | 0x00000018 | 0x1000 (r60) | 64x1x1, 8 workgroups per 4 tokens | u0 = o, u1 = z's planes, u2 = output planes, u3-u10, u12 = `gate.inc`'s constants, u11 = the norm's weight, u13 = seed, u14 = 1/128 and eps | output 4 KiB a plane |
 
 For `probe_ls_*`:
 - STEP is 256 for coalesced and 16 for broadcast and strided.

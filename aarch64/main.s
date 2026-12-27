@@ -355,10 +355,18 @@ _start:
         str     x0, [x1]
         b       .Lnext
 .Lopt_wave: NEXT_ARG x0                  // wave.s: and while the next layer's do,
-        bl      parse_u64               // in so many parts
+        ADR_L   x1, str_auto            // in so many parts, or as the prompt's
+        bl      gx_word_is              // length asks for (wv_choose)
+        ADR_L   x1, wv_auto
+        str     x0, [x1]
+        mov     x1, x0
+        mov     x0, #2
+        cbnz    x1, 1f
+        ldr     x0, [x20, x21, lsl #3]
+        bl      parse_u64
         cmp     x0, #WV_G
         b.hi    .Lusage
-        ADR_L   x1, wv_opt
+1:      ADR_L   x1, wv_opt
         str     x0, [x1]
         ADR_L   x1, wv_hopt
         str     x0, [x1]
@@ -4000,7 +4008,8 @@ msg_usage:
         .ascii "                       but in int8 where a run without it has the NPU's fp16, so the tokens may be others\n"
         .ascii "  --wave <parts>       As --gpu-ahead, with a prompt's passes cut into 2 to 4 parts: the GPU has a part's experts\n"
         .ascii "                       of one layer while the threads and the NPU are at the next one; the tokens are those\n"
-        .ascii "                       of --gpu-ahead (without the GPU's part of the attention)\n"
+        .ascii "                       of --gpu-ahead (without the GPU's part of the attention); auto: 2, and in a prompt of\n"
+        .ascii "                       1000 tokens or more the passes overlap and the GPU makes DeltaNet's steps too\n"
         .ascii "  --gpu-share <pct>    With --gpu: the GPU's percent of each layer's (token, expert) pairs (default auto: by the\n"
         .ascii "                       last layer's times; none in a Qwen4 prompt on the NPU, which is faster without the GPU,\n"
         .ascii "                       unless --gpu-dnh or --gpu-check is given)\n"

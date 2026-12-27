@@ -14,8 +14,9 @@ Offline tests of the Valhall tool chain (no GPU, no network, no Docker):
 3. shaders: every variant of aarch64/shaders/shaders.txt assembles, and runs in
    scripts/valhall_emu.py with results checked against Python (the expert kernels
    against scripts/valhall_qk.py and valhall_dq.py, swq8 against valhall_swq8.py, xq8 against
-   valhall_xq8.py, avl against valhall_avl.py, asc against valhall_asc.py, mvb against valhall_mvb.py, aqk against
-   valhall_aqk.py, dnh against valhall_dnh.py);
+   valhall_xq8.py, avl against valhall_avl.py, asc against valhall_asc.py, ysum against valhall_ysum.py, mvb against
+   valhall_mvb.py, aqk against valhall_aqk.py, dnh against valhall_dnh.py, dnh4 against
+   valhall_dnh4.py, dnc, dnk and dnn with it against valhall_dn7.py);
 4. emulator: a missing wait is caught at run time ("poison").
 """
 
@@ -477,6 +478,19 @@ def test_shaders(r):
                                     f'{", edge" if edge else ""}, {order}{f", rows padded {spad}" if spad else ""}'
                                     f'{f", scale {scale}" if scale else ""}): kernel vs the CPU steps')
             continue
+        if name in ('dnc', 'dnk', 'dnn', 'dnn_silu'):  # the four together: once, with dnn's
+            import valhall_dn7 as v7
+            for groups, sig, seed in v7.TEST_CASES:
+                if name == ('dnn' if sig else 'dnn_silu'):
+                    r.check(v7.check(groups, sig, seed, {'dnn': (code, meta)}, verbose=False) == 0,
+                            f'dnc, dnk, dnh4, {name} ({groups} groups, seed {seed}): kernels vs the CPU steps')
+            continue
+        if name == 'dnh4':
+            import valhall_dnh4 as v4
+            for groups, j0, heads, seed in v4.TEST_CASES:
+                r.check(v4.check(groups, j0, heads, seed, code=(code, meta), verbose=False) == 0,
+                        f'{name} ({groups} groups, heads {j0}..{j0 + heads - 1}, seed {seed}): kernel vs the CPU steps')
+            continue
         if name.startswith('dnh'):
             import valhall_dnh as vd
             for T, heads, seed, edge, j0, wgs in vd.TEST_CASES:
@@ -496,6 +510,11 @@ def test_shaders(r):
             import valhall_avl as vl
             for case in vl.TEST_CASES:
                 r.check(vl.check(*case, code=(code, meta), verbose=False) == 0, f'{name}: {case}')
+            continue
+        if name.startswith('ysum'):
+            import valhall_ysum as vy
+            for case in vy.TEST_CASES:
+                r.check(vy.check(*case, code=(code, meta), verbose=False) == 0, f'{name}: {case}')
             continue
         if name.startswith('asc'):
             import valhall_asc as vc

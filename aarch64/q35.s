@@ -26,31 +26,6 @@
         .equ    DP_OUT, 40
         .equ    DP_NW, 48
         .equ    DP_NKH, 56
-        .equ    QP_S, 0                         // q35_prefill's layer and pass (qp)
-        .equ    QP_DNB, 8
-        .equ    QP_B, 16
-        .equ    QP_POS0, 24
-        .equ    QP_ROW, 32
-        .equ    QP_M, 40
-        .equ    QP_BA, 48
-        .equ    QP_CONV, 56
-        .equ    QP_QN, 64
-        .equ    QP_KN, 72
-        .equ    QP_SHG, 80
-        .equ    QP_GATE, 88
-        .equ    QP_NKH, 96
-        .equ    QP_DTA, 104                     // the layer's dt bias and A
-        .equ    QP_UD, 112                      // q35_rows_item: rows, their
-        .equ    QP_US, 120                      // stride in bytes, their values
-        .equ    QP_UM, 128
-        .equ    QP_PD, 136                      // q35_pack_item: the same
-        .equ    QP_PS, 144
-        .equ    QP_PK, 152
-        .equ    QP_BA16, 160                    // b, a's BF16 rows (q4_rows_bf16), or 0
-        .equ    QP_GR, 168                      // q35_grp_item: 1: q35_rows_item first,
-        .equ    QP_GF1, 176                     // then per token the item QP_GF1 and
-        .equ    QP_GF2, 184                     // QP_GF2 (0: none)
-        .equ    QP_MI, 192                      // q35_mnp_item: its parts
         .equ    SNP_SHIFT, 18                   // q35_snap: chunks of the DeltaNet slots
         .equ    SNP_CHUNK, 1 << SNP_SHIFT       // for the pool (q35_snap_item)
 
@@ -61,6 +36,8 @@
         .global g_dn_bytes, dn_delta, snp_nodn, dn_dlt, q35_snap_slots, q35_cut
         .global dn_pend, dn_hsrc, dn_rbuf, q35_dn_flush, dnr_bytes, qp_g1
         .global dnb_head_item, qp_gates, dn_gnorm
+        .global dnb_conv4, dnb_gn4r             // (gxdnc.s)
+        .global dnb_kh_item, dnb_kh_t0, qp_even // (gxdn.s)
 
         .macro  SET_KTAB0 idx           // the kernels of a dense matrix (WTI_*: g_wt,
         ADR_L   x9, g_wt                // all 0, Q8_0, in v6)
@@ -1118,18 +1095,21 @@ q35_prefill:
         cmp     x10, #0
         ccmp    x11, #NPU_MIN_B, #0, ne
         csel    x24, x3, xzr, hs
+        bl      wv_choose                       // (--wave auto)
         ADR_L   x9, gd_aopt                     // more of them than a pass: with
         ldr     x9, [x9]                        // --gpu-ahead the GPU starts
         cmp     x11, x24                        // while the passes run
         csel    x9, x9, xzr, hi
         ADR_L   x10, gd_aheadp
         str     x9, [x10]
+        ADR_L   x9, gn_run                      // (DeltaNet on the GPU: whole
+        str     xzr, [x9]                       // fours of tokens, gxdn.s)
         sub     x0, x23, x4
         mov     x1, x24
-        bl      qp_even
+        bl      gn_even
         str     x0, [sp, #QF_PASS]
         sub     x0, x20, x23
-        bl      qp_even
+        bl      gn_even
         str     x0, [sp, #QF_PASS2]
         cbz     x24, 41f                        // the NPU: its matmuls cut for
         ldr     x9, [sp, #QF_PASS]              // passes of this size
@@ -1352,6 +1332,8 @@ q35_prefill:
         str     x1, [x28, #QP_M]
         lsl     x1, x1, #2
         str     x1, [x28, #QP_ROW]
+        ldr     x0, [x27, #D_KIND]              // its DeltaNet on the GPU?
+        bl      gn_layer
         ldr     x25, [sp, #QF_START]            // pos0 of the pass
         mov     x0, sp                          // several in flight? (flow.s: then
         ADR_L   x1, .Lqp_pass                   // each begins here, with a stack
@@ -1371,6 +1353,7 @@ q35_prefill:
         ldr     x9, [sp, #QF_CUT]               // at a snapshot's position: what
         cmp     x25, x9                         // the layer carries past it
         b.ne    80f
+        bl      gn_home
         mov     x0, x24
         bl      q35_snap_layer
 80:     ldr     x9, [sp, #QF_CUT]               // the passes before it, or after
@@ -1484,6 +1467,7 @@ q35_prefill:
         QP_DNBA                                 // DeltaNet: b, a, the gates (with
         JN_FIRST
 .Lqp_dn:                                        // the NPU while it ran the fused
+        bl      gn_home
         ADR_L   x0, dnb_conv_item               // projection), the convolution,
         ldr     x1, [x19, #CTX_NKH]             // the L2 norms
         ldr     x2, [x19, #CTX_NVH]
@@ -1859,6 +1843,7 @@ q35_prefill:
         mov     x25, x0                         // has begun with; after the last,
         b       .Lqp_pass                       // here only the loop's own stack
 .Lqp_experts:
+        bl      gn_home                         // (DeltaNet's states: gxdn.s)
         ADR_L   x9, wv_cur                      // the GPU is at them, and the next
         ldr     x9, [x9]                        // layer's passes wait for theirs
         cbz     x9, 18f                         // (wave.s)
@@ -2098,6 +2083,10 @@ q35_prefill:
         QP_DNBA
 44:     bl      dnb_kh_ok
         cbz     x0, 43f
+        mov     x0, x24                         // on the GPU (gxdn.s)
+        mov     x1, x26
+        bl      gn_pass
+        cbnz    x0, 45f
         MPROF   16
         mov     x0, #1
         mov     x1, x26
@@ -2106,7 +2095,7 @@ q35_prefill:
         ADR_L   x0, dnb_kh_item
         ldr     x1, [x19, #CTX_NKH]
         bl      tp_for
-        MPROF   18
+45:     MPROF   18
         b       .Lqp_npu_o
 43:     ldr     x0, [x28, #QP_DNB]
         ldr     x1, [x28, #QP_ROW]
@@ -3664,6 +3653,10 @@ dnb_gn4:
         fsqrt   v0.4s, v0.4s
         fmov    v1.4s, #1.0
         fdiv    v18.4s, v1.4s, v0.4s            // 1 / rms
+// its end with the sums' order of another (gxdn.s): the rows in x12-x15, 1 / rms
+// in v18, the rest as above
+dnb_gn4r:
+        ADR_L   x10, g_ctx
         ldr     x11, [x10, #CTX_Q4F]
         EXP_CONSTS
         mov     x10, #0
@@ -4035,7 +4028,8 @@ dnb_head4:
 // Nothing but the planes and S goes through memory: step by step for all heads
 // (q35_rows_item, dnb_conv_item, dnb_norm_item, dnb_head_item, dnb_qn_item)
 // the rows in f32 did several times, 48 MB a layer for 186 tokens instead of
-// 6. The last B mod 4 tokens one by one, with those items' functions.
+// 6. The last B mod 4 tokens one by one, with those items' functions. The tokens
+// before dnb_kh_t0 (whole fours) were the GPU's (gxdn.s).
 dnb_kh_item:
         stp     x29, x30, [sp, #-KH_REC]!
         stp     x19, x20, [sp, #16]
@@ -4049,7 +4043,8 @@ dnb_kh_item:
         and     sp, x9, #~63
         mov     x19, x0                         // jk
         ADR_L   x20, qp
-        mov     x21, #0                         // token t
+        ADR_L   x21, dnb_kh_t0                  // token t
+        ldr     x21, [x21]
         ldr     x22, [x20, #QP_B]
         mov     x23, sp                         // the tables
         add     x24, sp, #KH_R                  // the rows
@@ -4971,6 +4966,10 @@ q35_shadd_item:
         mov     x1, x22
         mov     x2, x19
         bl      moe_axpy
+        ADR_L   x9, g_ctx                       // (for the GPU's sums: wave.s)
+        ldr     x0, [x9, #CTX_BUF_BX]
+        add     x0, x0, x20
+        bl      wv_base
         mov     sp, x29
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
@@ -5059,5 +5058,6 @@ q35_cut:  .skip 16                              // --serve: a snapshot inside th
                                                 // position, its buffer (0: none)
 qp:       .skip QP_SZ                             // q35_prefill's layer and pass
 qp_ba:    .skip 512 * NPU_BATCH                 // b, a [token][128] (passes of
+dnb_kh_t0: .skip 8                              // the pass's first token for dnb_kh_item
 qp_gates: .skip 512 * NPU_BATCH                 // NPU_BATCH tokens with the NPU),
                                                 // beta [64], decay [64] a token

@@ -54,6 +54,9 @@ def jobs(name, src, d):
     if name.startswith('avl'):
         import valhall_avl as vl
         return [('40 blocks', 'a warp and block', 8 * 40, lambda: vl.check(1, 40, 1, code=code, verbose=False))]
+    if name.startswith('ysum'):
+        import valhall_ysum as vy
+        return [('a token', 'a warp', 32, lambda: vy.check(1, 1, code=code, verbose=False))]
     if name.startswith('asc'):
         import valhall_asc as vc
         return [('16 blocks', 'a warp and 4 blocks', 8, lambda: vc.check(1, 16, 1, code=code, verbose=False))]
@@ -64,6 +67,14 @@ def jobs(name, src, d):
         import valhall_aqk as vk
         n = len(vk.make_job(2, 5, 4, 1, d['D'], 1)['info'])
         return [(f'D {d["D"]}', '32 scores', n, lambda: vk.check(2, 5, 4, 1, d['D'], 1, code=code, verbose=False))]
+    if name in ('dnc', 'dnk', 'dnn', 'dnn_silu'):
+        import valhall_dn7 as v7
+        unit = {'dnc': ('half a head', 128), 'dnk': ('a key head', 16)}.get(name, ('a head', 32))
+        return [('4 tokens', unit[0], unit[1], lambda: v7.alone(name, code))]
+    if name == 'dnh4':
+        import valhall_dnh4 as v4
+        return [('a head', 'a warp and 4 tokens', 32, lambda: v4.check(1, 0, 1, 1, code=code, verbose=False)
+                 + v4.check(2, 0, 1, 1, code=code, verbose=False))]
     if name.startswith('dnh'):
         import valhall_dnh as vd
         return [('16 tokens', 'a warp and token', 4 * 16,
