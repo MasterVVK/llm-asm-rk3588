@@ -24,10 +24,10 @@
 // they are those of --gpu-ahead without the GPU's part of the attention (with
 // it that one leaves some layers' experts to the NPU: gd_layer).
 //
-// The GPU takes a part's groups from the front, those of the experts with the
-// most pairs, the threads from the end, when they wait. WP_ENDS says which are
-// left, with the number of the job, so that a claim made by an old look at it
-// fails; WP_LEFT counts the groups whose outputs are not there yet.
+// The GPU takes groups from the front (larger buckets of expert pair
+// counts first), the threads from the end when they wait. WP_ENDS says
+// which are left, with the job number to reject stale claims. WP_LEFT
+// counts groups still to finish or to hand back for retry (WP_NBAD).
 // ============================================================================
         .include "constants.s"
 
@@ -43,6 +43,9 @@
         .ifndef WV_KINDS
         .equ WV_KINDS,  4                       // WV_SPAN: a layer in four is one of
         .endif                                  // attention (a power of two)
+        .if WV_KINDS != 1 && WV_KINDS != 2 && WV_KINDS != 4
+        .error "WV_KINDS must be 1, 2 or 4 (four slots per part in wv_span)"
+        .endif
         // a part
         .equ WP_JOB,    0                       // the GPU's job (gd_wjob)
         .equ WP_LAYER,  GDJ_SZ                  // the layer + 1, 0: nothing to wait for
@@ -114,14 +117,14 @@
         .endm
 
 // uint64 wv_choose(uint64 tokens x11) -> x11: with --wave auto the order of the
-// prompt's passes by the tokens to run. From WV_LONG on, or with 0 as without
-// --wave: the tokens stay, and then the passes overlap with the earliest one that
-// is ready going on first (flow.s), DeltaNet's steps are the GPU's (gxdn.s), and
-// there are two parts. Fewer: 0, the experts and the logits as without --wave,
-// but one pass after the other: there, with the GPU, that is faster than passes
-// that overlap. No GPU (from the start, or after a failure), or no stacks for
-// the passes (fl_init), or 0 tokens: 0, all as without --wave. Set anew for every
-// run. Leaf, keeps all but x9, x10, x12, x13.
+// prompt's passes by the tokens to run. From WV_LONG on, keep the count,
+// overlap passes with the earliest ready one first (flow.s), let the GPU
+// run DeltaNet's steps (gxdn.s) and ask for two parts. Below WV_LONG with
+// the GPU, run one pass at a time and return 0. With x11 = 0 or no GPU,
+// restore the pass limit and return 0. All zero returns in auto clear
+// fl_pol and gn_opt. A later fl_init failure limits passes to one at once,
+// and only the next choice sees that limit and returns 0. Without auto
+// keep x11 and the settings. Leaf, clobbers x9, x10, x12, x13.
         .ifndef WV_LONG
         .equ WV_LONG,           1000
         .endif
@@ -435,9 +438,9 @@ wv_item:
         ldp     x29, x30, [sp], #32
         ret
 
-// uint64 wv_help(void) -> x0: 1 when the threads ran some of the groups that are
-// left, one each, 0: there was none for them. While the NPU has a matmul and
-// they have nothing else to do (npu.s: npu_mm_end): of the oldest job that has
+// uint64 wv_help(void) -> x0: 1 if the threads were sent for a group each,
+// even if the GPU took the last one first, 0 if none were sent. While the NPU
+// has a matmul and they have nothing else to do (npu.s: npu_mm_end):
 // any, those of its end, if they are small (WV_FEW): soon done, and a block of
 // the GPU's for a pair or two. With wv_hopt 2 only of a job that the GPU would not
 // end in time (wv_late).
@@ -742,8 +745,9 @@ wv_chunk:
         ret
 
 // void wv_build(part *p x0): its pairs by expert, in groups of WV_B and what is
-// left of each expert, an expert's groups side by side, those with the most
-// pairs first; then they are the GPU's and the threads'
+// left of each expert. An expert's groups stay together. Buckets go from
+// most pairs to fewest (count / 8, capped at WV_K - 1), experts by index
+// within a bucket. The GPU and the threads can then take groups.
 wv_build:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]

@@ -997,6 +997,7 @@ jn_step:
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #96
         ret
+
 // void jn_heads(void): the next tokens of each answer of the pass (its record still
 // at the token that was run) into LN_OUT, up to the first that is not its draft, and
 // how many drafts were right: LN_A. By heads.s's codes, those without drafts up to

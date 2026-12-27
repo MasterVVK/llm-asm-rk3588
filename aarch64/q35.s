@@ -5064,7 +5064,7 @@ snp:      .skip 32                              // q35_snap_item's slots, snapsh
 q35_cut:  .skip 16                              // --serve: a snapshot inside the prompt: its
                                                 // position, its buffer (0: none)
 qp:       .skip QP_SZ                             // q35_prefill's layer and pass
-qp_ba:    .skip 512 * NPU_BATCH                 // b, a [token][128] (passes of
+qp_ba:    .skip 512 * NPU_BATCH                 // b, a [token][128]
 dnb_kh_t0: .skip 8                              // the pass's first token for dnb_kh_item
-qp_gates: .skip 512 * NPU_BATCH                 // NPU_BATCH tokens with the NPU),
-                                                // beta [64], decay [64] a token
+qp_gates: .skip 512 * NPU_BATCH                 // beta [64], decay [64] a token (both:
+                                                // passes of NPU_BATCH tokens at most)

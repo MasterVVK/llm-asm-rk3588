@@ -76,7 +76,7 @@
 
         .text
         .global _start, srv_entries, srv_save_slot, rows_free_ab, srv_same
-        .global spec_bufs, spec_setup, spec_chain_n, spec_mtp, spec_dmax, spec_gate1, spec_nd, srv_entries
+        .global spec_bufs, spec_setup, spec_chain_n, spec_mtp, spec_dmax, spec_gate1, spec_nd
         .global srv_cut, srv_emit, srv_waits
 
         .macro FLAG sym, target

@@ -61,8 +61,10 @@
 // void fl_layer(void *frame x0, void *entry x1): q35_prefill before the first
 // pass of a layer, with the registers of its loop: its frame (QF_..) and where
 // a pass begins (x25: its position). fl_act = 1 when passes of the layer may
-// overlap: two at least before the snapshot's position or from it on, on the
-// NPU, with its helper thread, and none of the GPU's parts of a pass (gpux.s)
+// at least two passes on one side of the snapshot, the NPU with its helper
+// thread and no GPU part of a pass from gpux.s. The last pass may be the
+// CPU's alone (31 tokens at PASS 16 give 16 and 15): fl_may then waits
+// for the others before starting it.
 fl_layer:
         stp     x29, x30, [sp, #-32]!
         stp     x0, x1, [sp, #16]

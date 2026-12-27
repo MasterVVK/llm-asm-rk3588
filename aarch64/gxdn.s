@@ -5,8 +5,9 @@
 // A pass of a DeltaNet layer goes from the NPU's fused projection by a step of the
 // threads to its output projection: the convolution and silu of q, k and v, the
 // norms, the heads' states over the pass's tokens, the gated norm (q35.s:
-// dnb_kh_item). It is the threads' largest step of such a layer. With --gpu-ahead,
-// whose results need not be the exact mode's, the GPU makes it here: one job a pass
+// dnb_kh_item). It is the threads' largest step of such a layer. In the long prompts
+// of --wave auto (wave.s: wv_auto), whose results need not be those of a run without
+// it, the GPU makes it here (gn_opt, and what gn_even asks for): one job a pass
 // of four kernels, each behind the one before (shaders/dnc, dnk, dnh4, dnn), while
 // the threads do steps of other passes (flow.s: fl_gwait).
 //
@@ -22,10 +23,11 @@
 // fours of tokens but for the last (q35_prefill), so that is about once a layer.
 //
 // The kernels add the products of a sum in another order than the threads do, in
-// the last bits another result. So who makes the step may not hang on time: with
-// --gpu-ahead all passes of at least GN_MIN tokens go this way. When a job fails
-// the threads make what it should have (gn_make: gxdnc.s, the same bits), and the
-// GPU takes no more.
+// the last bits another result. So who makes the step may not hang on time: when
+// gn_run is set, all passes of at least GN_MIN tokens go this way, but for the last
+// tokens of a pass, fewer than four, which are the threads'. When a job fails the
+// threads make what it and those behind it should have (gn_make: gxdnc.s, the same
+// bits), to the prompt's end, and the GPU takes no more.
 //
 // Memory: the CPU caches it, the GPU does not see the caches (gxdirect.s): what the
 // GPU reads is cleaned, what it wrote dropped from the caches before it is read.
@@ -1114,7 +1116,7 @@ gnm_rep3: .asciz " ms\n"
         .data
         .balign 8
 gn_opt: .quad   0                               // 1: DeltaNet's steps on the GPU where
-                                                // --gpu-ahead acts
+                                                // the experts are ahead (gd_aheadp)
 gn_cur: .quad   -1                              // the newest state, -1: the slots have it
         .bss
         .balign 8
