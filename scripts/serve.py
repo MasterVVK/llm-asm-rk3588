@@ -80,7 +80,10 @@ C degrees Celsius (four minutes at most). A document that is being read leaves t
 time to the chats. While the board is hotter, a question that is being typed is not
 read ("busy"). With --together the answers of others keep it warm: a new one would
 wait until they are over. With --cool-beside C2 (at least C) it waits for C2 degrees
-while others go on, and is read in parts of 256 tokens.
+while others go on, and is read in parts of 256 tokens. One answer alone may keep the
+board above that, so for one that waits the answers under way stand still, for three
+seconds at most, then go on for four times as long or more; no answer stands still
+for more than some 15 seconds in all.
 SIGTERM and Ctrl-C end the server when the engine has done the token that it is at, or
 the part of a text (up to 3,072 tokens): a service needs time for its end (systemd:
 TimeoutStopSec=300). The engine itself does not hear them, and ends after that. When
@@ -121,6 +124,7 @@ REQ = b"REQ1"
 STOP_BYTE = b"S"
 STOP_ONE = b"X"                 # with a u32, a talk's number: that answer, one of several
 JOIN_BYTE = b"J"                # the answer in progress goes on beside others
+NOBODY = 0xFFFFFFFF             # no talk has this number: STOP_ONE and this stop nothing (breathe)
 LEFT_S = 900                    # an engine that says something and does not stop in this time is lost (before its first
                                 # token it may be reading a long prompt that it cannot leave: that takes what it takes)
 DRIVERS = re.compile(r"mali|kbase|rknpu|iommu", re.I)   # the lines of the NPU's and the GPU's drivers in the kernel's log
@@ -252,6 +256,10 @@ THERMAL = "/sys/class/thermal"  # where the system says how hot it is
 COOL_S = 240                    # --cool: no longer than that before a part, which is as long as the engine reads
 BESIDE_PART, BESIDE_SHARE = 256, 0.5    # --together: tokens of a new text read at once while answers go on, and what of
                                         # that time those then have before the next ones
+BREATH_S, BREATH_MOST = 3, 15   # --cool-beside: for one that waits the answers under way stand still so many seconds at
+                                # most, one answer so many in all
+BREATH_SHARE, BREATH_AGAIN = 4, 30      # until they do so again they go on for so many times as long, or for so many
+                                        # seconds when it did not help
 READ_S = 22                     # in so many seconds, in passes of 256 tokens, eight of them at most
 
 
@@ -287,6 +295,7 @@ class Going:
         self.asked = self.begun = self.ended = False    # to stop; its first, its last frame is here
         self.part = False       # a question that is still being typed
         self.may = False        # its answer may go on beside others
+        self.stood = 0.0        # seconds that it stood still for others (breathe)
         self.no = 0             # it does, by its talk's number
         self.others = 0         # so many answers were beside it when it was sent
         self.owed = self.told = False   # stop(): the engine is to be told once the request in its input has begun; it is told
@@ -355,6 +364,7 @@ class Engine:
         self.yields = None      # a request that is stopped, to go on later, when another one comes
         self.documents = None   # --docs
         self.cool_to = self.cool_beside = 0     # --cool, --cool-beside
+        self.breath_from = 0    # no breathe() before that (time.monotonic)
         self.speed = 60         # tokens a second of the last long text
         self.known = {}         # the engine's talks by their numbers: Talk, the one used last at the end (some that the
                                 # engine has given up are still among them)
@@ -500,6 +510,34 @@ class Engine:
         """Whether the board has to cool down before it reads on (--cool; --cool-beside: while other answers go on)."""
         return self.cool_to and hottest() > (self.cool_beside if self.beside and self.cool_beside else self.cool_to)
 
+    def breathe(self, client=None):
+        """One answer alone keeps the board hotter than --cool-beside, and a second without work cools its hottest place by
+        ten degrees: so the answers that go on stand still for the request that has the engine's turn, until it may be read.
+        -> whether the board is cool enough now. The caller holds self.lock: nothing is read meanwhile, and the passes of
+        answers use neither the NPU nor the GPU. No signal does it, which others send too: between two passes the engine
+        takes the order to stop one answer, and waits for its number; that comes when it may go on, and is nobody's. If
+        this server dies meanwhile the engine finds its input closed, and ends. It is over at once when the one that waits
+        leaves, or one of those that stand has to be stopped: that needs the engine's input too."""
+        t0 = time.monotonic()
+        with self.count:
+            stand = list(self.beside.values())
+        if not (self.cool_beside and stand) or t0 < self.breath_from or max(go.stood for go in stand) >= BREATH_MOST:
+            return False
+        with self.pen:
+            self.write(STOP_ONE)
+            try:
+                while (hot := self.hot()) and self.beside and not self.leaving and time.monotonic() - t0 < BREATH_S:
+                    if any(go.asked and not go.told for go in stand) or client and has_left(client):
+                        break
+                    time.sleep(0.1)
+            finally:
+                self.write(struct.pack("<I", NOBODY))
+        took = time.monotonic() - t0
+        for go in stand:
+            go.stood += took
+        self.breath_from = t0 + took + (BREATH_AGAIN if hot and took >= BREATH_S else took * BREATH_SHARE)
+        return not hot
+
     def a_part(self):
         """How many tokens of a long text are read at once: with --cool those between two such breaks, while other answers
         go on those between two turns of theirs; 0: all."""
@@ -584,7 +622,7 @@ class Engine:
             while self.cool_to and not typed:
                 if client and has_left(client):
                     raise ClientLeft()
-                if self.leaving or not self.hot() or time.monotonic() - t0 >= COOL_S:
+                if self.leaving or not self.hot() or time.monotonic() - t0 >= COOL_S or self.breathe(client):
                     break
                 time.sleep(0.2)
             waited += time.monotonic() - t0
@@ -618,9 +656,11 @@ class Engine:
                         read_s, cached = read_s + end["prompt_s"], end["cached_tokens"] if cached is None else cached
                         if end["stop"] == CUT and not go.asked and not typed:         # (nobody stopped it: there is more to read,
                             theirs = end["prompt_s"] * BESIDE_SHARE
+                            self.breath_from += end["prompt_s"]     # (they did not go on while it was read)
                             reached, further = end["prompt_tokens"], end["prompt_tokens"] > reached     # all at once if a part
                             break                                                       # came no further than the one before it)
-                        end.update(prompt_s=read_s, cached_tokens=cached, cooled_s=waited if self.cool_to else None, from_file=from_file, rested_ms=rested)
+                        end.update(prompt_s=read_s, cached_tokens=cached, cooled_s=waited if self.cool_to else None, from_file=from_file, rested_ms=rested,
+                                   stood_s=go.stood)
                         if unfit and end["stop"] != CUT:                # (this chat has the document's state now, as a rule)
                             threading.Thread(target=self.documents.renew, args=(text,), daemon=True).start()
                     yield ev
@@ -1643,6 +1683,8 @@ class Handler(BaseHTTPRequestHandler):
                    "queued_ms": round((t_start - t0) * 1e3, 2), "npu": bool(end["npu"])}
         if end["cooled_s"] is not None:
             timings["cooled_ms"] = round(end["cooled_s"] * 1e3, 2)
+        if end["stood_s"]:
+            timings["stood_ms"] = round(end["stood_s"] * 1e3, 2)
         if end["rested_ms"]:
             timings["rested_ms"] = end["rested_ms"]
         held = "; %(talks)d chats kept: %(tokens)d tokens, %(mib)d MiB" % eng.held if eng.talks > 1 else ""
@@ -1652,6 +1694,8 @@ class Handler(BaseHTTPRequestHandler):
             held = ", %.1f s of rests" % (end["rested_ms"] / 1e3) + held
         if end["cooled_s"] and end["cooled_s"] >= 0.5:
             held = ", after %.0f s of cooling down" % end["cooled_s"] + held
+        if end["stood_s"]:
+            held += ", stood still %.1f s for others" % end["stood_s"]
         if end["from_file"]:
             timings["from_file"] = True
         sys.stderr.write("%s %d+%d tokens (%d of them not run again%s), first token %.0f ms, %s%s%s\n" % (
