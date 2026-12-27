@@ -5,6 +5,10 @@
 
         .arch   armv8.2-a+dotprod+fp16
 
+// The process's status when the NPU failed or the GPU's driver does not answer
+// (serve.py: EXIT_HW). 1: other errors, 2: the command line.
+        .equ EXIT_HW,           3
+
 // --- Linux AArch64 (asm-generic) syscall numbers ---
         .equ SYS_faccessat,     48
         .equ SYS_openat,        56

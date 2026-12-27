@@ -39,7 +39,31 @@
         .text
         .global jn_on, jn_na, jn_al, jn_rt, jn_n, jn_l, jn_join, jn_step, jn_stop, jn_in, jn_out, jn_can
 
-// uint64 jn_can(void) -> x0: 1: one more answer can go on here. Leaf, x9-x11.
+// Test builds only: fail the Nth anonymous mapping of this file once.
+        .ifdef JN_FAIL_MAP
+        .pushsection .data
+        .balign 8
+jn_maps_left: .quad JN_FAIL_MAP
+        .popsection
+jn_map:
+        ADR_L   x9, jn_maps_left
+        ldr     x10, [x9]
+        subs    x10, x10, #1
+        str     x10, [x9]
+        b.ne    sys_mmap_anon
+        mov     x0, #-12
+        ret
+        .endif
+
+        .macro JN_MAP_ANON
+        .ifdef JN_FAIL_MAP
+        bl      jn_map
+        .else
+        bl      sys_mmap_anon
+        .endif
+        .endm
+
+// jn_can() -> x0: a prepared record, or 0 to ignore 'J' and keep going.
 jn_can:
         ADR_L   x9, g_ctx
         ldr     x9, [x9, #CTX_IS_Q4]
@@ -50,7 +74,58 @@ jn_can:
         cmp     x9, #0
         ccmp    x10, #0, #4, ne
         ccmp    x11, #JN_MAX, #2, ne
-        cset    x0, lo
+        b.lo    jn_prepare
+        mov     x0, #0
+        ret
+
+// Only the server thread takes records. Between 'J' and srv_join it
+// cannot start another answer, so both calls find the same free record.
+// LN_NO stays zero until join. Even if only LN_ST succeeded, reuse it
+// on the next attempt. These bounded caches live until exit_group.
+jn_prepare:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        ADR_L   x19, jn_rec
+        mov     x9, #JN_MAX
+1:      ldr     x10, [x19, #LN_NO]
+        cbz     x10, 2f
+        add     x19, x19, #LN_SZ
+        subs    x9, x9, #1
+        b.ne    1b
+        mov     x0, #0
+        b       9f
+2:      ldr     x9, [x19, #LN_ST]               // its state's place, once
+        cbnz    x9, 3f
+        bl      q35_snap_bytes
+        add     x20, x0, #63
+        and     x20, x20, #~63
+        add     x0, x20, #SCR_SEENSZ
+        JN_MAP_ANON
+        cmn     x0, #4096
+        mov     x9, x0
+        mov     x0, #0
+        b.hi    9f
+        add     x10, x9, x20
+        str     x9, [x19, #LN_ST]
+        str     x10, [x19, #LN_SEEN]
+3:      ADR_L   x9, jn_mh                       // the streams of a pass's rows, once
+        ldr     x9, [x9]
+        cbnz    x9, 4f
+        ADR_L   x9, g_ctx
+        ldr     x0, [x9, #CTX_DIM]
+        lsl     x0, x0, #4
+        mov     x10, #JN_MAX
+        mul     x0, x0, x10
+        JN_MAP_ANON
+        cmn     x0, #4096
+        mov     x9, x0
+        mov     x0, #0
+        b.hi    9f
+        ADR_L   x10, jn_mh
+        str     x9, [x10]
+4:      mov     x0, x19
+9:      ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
         ret
 
 // uint64 jn_join(uint64 n x0, uint64 token x1, uint64 most x2, const uint64 *t x3,
@@ -67,45 +142,10 @@ jn_join:
         stp     x2, x3, [sp, #64]
         stp     x4, x5, [sp, #80]
         stp     x6, x7, [sp, #96]
-        ADR_L   x19, jn_rec
-        mov     x9, #JN_MAX
-1:      ldr     x10, [x19, #LN_NO]
-        cbz     x10, 2f
-        add     x19, x19, #LN_SZ
-        subs    x9, x9, #1
-        b.ne    1b
-        mov     x0, #0
-        b       9f
-2:      ldr     x9, [x19, #LN_ST]               // its state's place, once
-        cbnz    x9, 3f
-        bl      q35_snap_bytes
-        add     x20, x0, #63
-        and     x20, x20, #~63
-        add     x0, x20, #SCR_SEENSZ
-        bl      sys_mmap_anon
-        cmn     x0, #4096
-        mov     x9, x0
-        mov     x0, #0
-        b.hi    9f
-        add     x10, x9, x20
-        str     x9, [x19, #LN_ST]
-        str     x10, [x19, #LN_SEEN]
-3:      ADR_L   x9, jn_mh                       // the streams of a pass's rows, once
-        ldr     x9, [x9]
-        cbnz    x9, 4f
-        ADR_L   x9, g_ctx
-        ldr     x0, [x9, #CTX_DIM]
-        lsl     x0, x0, #4
-        mov     x10, #JN_MAX
-        mul     x0, x0, x10
-        bl      sys_mmap_anon
-        cmn     x0, #4096
-        mov     x9, x0
-        mov     x0, #0
-        b.hi    9f
-        ADR_L   x10, jn_mh
-        str     x9, [x10]
-4:      mov     x0, #0                          // the state
+        bl      jn_prepare
+        cbz     x0, 9f
+        mov     x19, x0
+        mov     x0, #0                          // the state
         ldr     x1, [x19, #LN_ST]
         bl      q35_snap
         ADR_L   x20, tk_here
@@ -470,7 +510,7 @@ jn_room:
         madd    x0, x20, x11, x0
         add     x0, x0, x21
         add     x0, x0, #4096                   // (the MTP block's ring)
-        bl      sys_mmap_anon
+        JN_MAP_ANON
         cmn     x0, #4096
         mov     x9, x0
         mov     x0, #0

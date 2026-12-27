@@ -73,10 +73,16 @@ def engine():
         mark = (re.findall(rb"\[([a-z0-9-]+)\]", text) or [b"none"])[-1]
         sent, why, ran = 0, 0, kept + len(text)
         count, word = LONG.get(mark.split(b"-")[0], (TOKENS, b" " + mark))
+        if mark.startswith((b"burnt", b"fell")):                    # (the NPU failed; or anything else)
+            sys.exit(3 if mark.startswith(b"burnt") else 1)
         if not mark.startswith(b"read"):
-            time.sleep(SOLID_S if mark.startswith(b"solid") else PROMPT_S)
+            time.sleep(SOLID_S if mark.startswith((b"solid", b"melts")) else PROMPT_S)
+            if mark.startswith(b"melts"):                           # (the NPU fails at its end)
+                sys.exit(3)
         elif select.select([i], [], [], READ_S)[0]:
             count, why, ran = 1, 4, 5   # (its first 5 tokens; the byte is read after the end, as with one token at most)
+        if mark.startswith(b"short"):
+            count, why = 2, 3           # (stopped, and nobody had asked for it)
         while sent < min(limit or count, count):
             if why == 0 and select.select([i], [], [], 0)[0] and not mark.startswith(b"deaf"):
                 take(1)             # (any byte is a stop)
@@ -289,8 +295,8 @@ def main():
     right("the chat again", "chat-c", s.ask("chat-c", True, [("[chat-a]", a)]))
     s.leave("chat-d", "fin", PROMPT_S + 5 * TOKEN_S, True, [("[chat-a]", a)])
     right("the chat with a part of an answer", "chat-e", s.ask("chat-e", True, [("[chat-a]", a), ("[chat-d]", " chat-d chat-d")]))
-    # the engine's rests, when it made some (--rest)
-    for m, want in (("rest", (1234, "stop")), ("work", (None, "stop"))):
+    # the engine's rests, when it made some (--rest); an answer that ended before its end does not say that it is whole
+    for m, want in (("rest", (1234, "stop")), ("work", (None, "stop")), ("short", (None, "length"))):
         c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=30)
         c.request("POST", "/v1/chat/completions", s.body(m, False), {"Content-Type": "application/json"})
         d = json.loads(c.getresponse().read()); c.close()
@@ -341,7 +347,7 @@ def main():
     ts = [threading.Thread(target=lambda m=m: right("after a text that is read to its end", m, s.ask(m))) for m in ("wait-1", "wait-2")]
     [t.start() for t in ts]; [t.join() for t in ts]
     # one that is deaf: the server ends, nobody gets the rest of that answer
-    s.leave("deaf-1", "rst", 0.03)
+    s.leave("deaf-1", "rst", 0.1)            # (its question has to have come)
     got = s.ask("after-deaf")
     if not got.startswith("no answer"):
         bad.append("a deaf engine: an answer all the same, %r" % got[:60])
@@ -360,7 +366,7 @@ def main():
     def deaf(case):
         what, kernel, stays = case
         s = Server(serve, left_s=1, kernel=kernel or [], unread=kernel is None)
-        s.leave("deaf-2", "rst", 0.03)
+        s.leave("deaf-2", "rst", 0.4)       # (when the engine has fallen silent)
         got = s.ask("after-deaf")
         e = [int(x) for x in subprocess.run(["pgrep", "-P", str(s.p.pid)], capture_output=True, text=True).stdout.split()]
         time.sleep(0.5)
@@ -508,6 +514,34 @@ def main():
             want = (200, ran[0], "length") if whole and ran else (503, 0, "the server ends")
             if len(ran) != 1 or bool(ran[0]) != bool(whole) or ran[0] > whole // 2 or got[mark] != want or got["queued"] != (503, 0, "the server ends"):
                 bad.append("asked to end in %s: the engine sent %r tokens; %r to the one, %r to the next" % (mark, ran, got[mark], got["queued"]))
+    # that fails while the server is being ended: it says so too
+    s, got = Server(serve), []
+    t = threading.Thread(target=lambda: got.append(s.end_of("melts-1", True)))
+    t.start(); time.sleep(PROMPT_S + 0.5); s.p.send_signal(signal.SIGTERM)
+    try:
+        rc = s.p.wait(15)
+    except subprocess.TimeoutExpired:
+        rc = "none"
+        s.p.kill()
+    t.join(); s.err.seek(0)
+    said = s.err.read()
+    if rc != 3 or "after a failure" not in said or "Traceback" in said or got[0][0] == 200:
+        bad.append("the engine fails while the server ends: exit code %r, %r, %r" % (rc, got, said[-200:]))
+    s.dir.cleanup()
+    # an engine that ends by itself: after a failure of the NPU or the GPU nobody is to start it anew unseen
+    for mark, want in ("burnt-1", 3), ("fell-1", 1):
+        s = Server(serve)
+        s.end_of(mark, False)
+        try:
+            rc = s.p.wait(20)
+        except subprocess.TimeoutExpired:
+            rc = "none"
+            s.p.kill()
+        s.err.seek(0)
+        said = s.err.read()
+        if rc != want or ("after a failure" in said) != (want == 3) or "Traceback" in said:
+            bad.append("%s, the engine's own end: exit code %r, not %d, %r" % (mark, rc, want, said[-200:]))
+        s.dir.cleanup()
     # an engine that does not know the flags of its requests
     s = Server(serve, old=True)
     try:

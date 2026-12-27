@@ -1082,7 +1082,7 @@ gd_kick:
 // gd_hang: that thread has not come back in GD_LIMIT_S: a message and the end
 gd_hang:
         GD_SAY  gdm_hang
-        mov     x0, #1
+        mov     x0, #EXIT_HW
         b       sys_exit_group
 
 // void gd_await(const uint32 *a x0): asleep until *a is not 0; the GPU's thread

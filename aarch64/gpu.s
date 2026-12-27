@@ -73,7 +73,7 @@
         .global gpu_queue_init, gpu_cs_begin, gpu_cs_emit, gpu_cs_move32
         .global gpu_cs_move48, gpu_cs_move64, gpu_cs_wait_all, gpu_cs_tail
         .global gpu_cs_dump, gpu_submit, gpu_wait, gpu_close, gpu_cache_clean
-        .global gpu_sync_off, gpu_drain, gpu_dead
+        .global gpu_sync_off, gpu_sync_at, gpu_drain, gpu_dead
         .global gpu_cache_inval, gpu_write_hex, gpu_kv, gpu_err, gpu_st
         .global gpu_import, gpu_import_mmap, gpu_import_map, gpu_import_unmap
         .global gpu_import_free, gpu_import_drop, gpu_alloc_limit, gpu_import_rw
@@ -1284,7 +1284,9 @@ gpu_sync_off:
 // r42 = ++seq, SYNC_SET32 (system scope, error propagation) [r40] = r42,
 // ERROR_BARRIER; the object starts as seq - 1 without an error. The job is
 // done when gpu_wait sees seq; the work before must end in a WAIT on what it
-// started.
+// started. The object lies where gpu_sync_at says (an offset in the event page, for
+// this one job), 0: gpu_sync_off: for a job whose end is looked at when many more
+// may have been handed in.
 gpu_cs_tail:
         stp     x29, x30, [sp, #-32]!
         stp     x19, x20, [sp, #16]
@@ -1294,7 +1296,11 @@ gpu_cs_tail:
         str     x19, [x9, #GS_SEQ]
         mov     x0, x19
         bl      gpu_sync_off
-        mov     x20, x0
+        ADR_L   x10, gpu_sync_at
+        ldr     x20, [x10]
+        str     xzr, [x10]
+        cmp     x20, #0
+        csel    x20, x20, x0, ne
         ldr     x0, [x9, #GS_EVT_CPU]
         cbz     x0, 1f                  // no device (gputest dump)
         add     x0, x0, x20
@@ -2017,6 +2023,7 @@ gpu_st:         .skip GS_SIZE
 gpu_imp_sel:    .skip 8                 // the import slot of gpu_import*
         .balign 64
 gpu_ioc:        .skip 128               // ioctl arguments
+gpu_sync_at:    .skip 8                 // where the next job's sync object is, 0: gpu_sync_off
 gpu_dead:       .skip 8                 // 1: the queue group had an error (gpu_drain)
 gpu_dlock:      .skip 8
 gpu_note:       .skip NOTE_SIZE         // a notification (or the DDK version)

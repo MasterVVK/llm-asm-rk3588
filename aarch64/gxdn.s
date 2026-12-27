@@ -62,7 +62,8 @@
         .ifndef GN_LIMIT_S                      // less; after so much more the GPU
         .equ GN_LIMIT_S, 9                      // counts as hung
         .endif
-        .equ GN_STAMP,  EVT_GN                  // in the event page: a job's times
+        .equ GN_STAMP,  EVT_GN                  // in the event page: a job's times and,
+        .equ GN_SYNC,   (GN_STAMP + 32)         // behind them, its sync object, a set's
         .equ GN_US,     17                      // us of the GPU a token, about
         .equ GN_ITP,    32                      // planes of an item
 
@@ -761,6 +762,10 @@ gn_submit:
         add     x0, x9, #GN_STAMP
         add     x0, x0, x24, lsl #6
         bl      gx_begin
+        mov     x9, #GN_SYNC                    // (its own: a pass may wait for its
+        add     x9, x9, x24, lsl #6             // experts while more batches of them
+        ADR_L   x10, gpu_sync_at                // are handed in than gpu_sync_off has
+        str     x9, [x10]                       // objects: an error would be lost)
         mov     x20, #0
 2:      ADR_L   x9, gn_disp                     // entries, workgroups a group
         add     x9, x9, x20, lsl #3
@@ -782,10 +787,10 @@ gn_submit:
         bl      gx_end
         cbz     x2, 9f                          // (an error, but in the ring: it is waited
         mov     x20, x0                         // for: the GPU may write to its buffers)
-        bl      gpu_sync_off
         ADR_L   x9, gpu_st
         ldr     x9, [x9, #GS_EVT_CPU]
-        add     x1, x9, x0
+        add     x1, x9, #GN_SYNC
+        add     x1, x1, x24, lsl #6
         stp     x20, x1, [x19, #GNJ_SEQ]
         mrs     x9, cntfrq_el0
         .if     GN_LATE_S != 1
@@ -814,8 +819,10 @@ gn_submit:
 // void gn_look(void): gn_ndone: the jobs up to it are done. The first that failed is
 // gn_bad (0: none): it and all behind it are the threads' (gn_make), and count as done
 // only when the GPU has none of them any more: they are made in the same buffers. A
-// job that the GPU does not end in GN_LIMIT_S, without an error: nobody knows what it
-// still writes: the end of the process (as gd_await). x0-x18 may change.
+// job that the GPU does not end in GN_LIMIT_S: nobody knows what it still writes: the
+// end of the process (as gd_await). That the driver has told of an error (gpu_dead) is
+// not the end of a job: after a fault the group goes on with those behind it, and of
+// one that it ends it tells before the GPU has stopped. x0-x18 may change.
 gn_look:
         ADR_L   x9, gn_njob
         ldp     x10, x11, [x9]                  // (gn_ndone: the caller's)
@@ -836,10 +843,7 @@ gn_look:
 2:      ldr     x17, [x16]                      // the value and its error at once
         sub     w16, w17, w15
         tbz     w16, #31, 3f
-        ADR_L   x16, gpu_dead                   // under way
-        ldr     x16, [x16]
-        cbnz    x16, 4f
-        ldr     x14, [x14, #GNJ_END]
+        ldr     x14, [x14, #GNJ_END]            // under way
         mrs     x15, cntvct_el0
         subs    x15, x15, x14
         b.hs    8f

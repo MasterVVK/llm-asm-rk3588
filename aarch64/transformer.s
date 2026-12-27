@@ -3077,7 +3077,7 @@ transformer_forward_batch:
         mov     x0, #2
         ADR_L   x1, msg_npu_err
         bl      write_cstr
-        mov     x0, #1
+        mov     x0, #EXIT_HW
         b       sys_exit_group
 
 // void moe_prefill(const uint32 *toks x0, uint64 n x1, int compute_logits x2,

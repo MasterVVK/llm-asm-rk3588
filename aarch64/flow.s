@@ -177,6 +177,8 @@ fl_init:
 8:      ADR_L   x9, fl_most
         mov     x10, #1
         str     x10, [x9]
+        ADR_L   x9, wv_most                     // (wv_choose sets fl_most from it)
+        str     x10, [x9]
         mov     x0, #-1
 9:      ldr     x21, [sp, #32]
         ldp     x19, x20, [sp, #16]

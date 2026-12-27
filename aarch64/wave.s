@@ -35,7 +35,7 @@
         .global wv_begin, wv_layer, wv_in, wv_out, wv_chunk
         .global wv_take, wv_took, wv_fail, wv_help, wv_ready
         .global wv_span_rows, wv_sumx, wv_base
-        .global wv_opt, wv_np, wv_cur, wv_hopt, wv_auto, wv_choose
+        .global wv_opt, wv_np, wv_cur, wv_hopt, wv_auto, wv_most, wv_choose
 
         .equ WV_B,      32                      // pairs of a group (moe.s: MO_B)
         .equ WV_K,      64                      // the experts' order: by pairs / 8

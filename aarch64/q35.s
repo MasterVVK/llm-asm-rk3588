@@ -2262,7 +2262,7 @@ q35_prefill:
         mov     x0, #2
         ADR_L   x1, msg_npu_err
         bl      write_cstr
-        mov     x0, #1
+        mov     x0, #EXIT_HW
         b       sys_exit_group
 
 // jn_first(uint64 layer x0) -> x0, x1; jn_next(uint64 layer x0) -> x0, x1, x2:

@@ -83,7 +83,10 @@ wait until they are over. With --cool-beside C2 (at least C) it waits for C2 deg
 while others go on, and is read in parts of 256 tokens.
 SIGTERM and Ctrl-C end the server when the engine has done the token that it is at, or
 the part of a text (up to 3,072 tokens): a service needs time for its end (systemd:
-TimeoutStopSec=300). The engine itself does not hear them, and ends after that.
+TimeoutStopSec=300). The engine itself does not hear them, and ends after that. When
+the engine ends by itself the server does too, with status 1, or 3 when the NPU failed
+or the GPU's driver did not answer, while the server is being ended too: look at the
+kernel's log before a new start (RestartPreventExitStatus=3).
 The template is rendered as text, so special-token strings inside messages
 become those tokens (as with the Jinja templates of other servers; Qwen4's
 reference encoder keeps them as text).
@@ -144,10 +147,11 @@ ANYTHING = re.compile("")                       # after the template's last toke
 TURN_END = re.compile(r"<\|im_end\|>")          # after an answer
 WORD_END = re.compile(r" |<\|im_end\|>")        # after a word of a question: a letter more would be another word
 NO_SPACE = re.compile(r"\S")                    # before a question: a space would join the line's end in one token
-STOPS = {0: "stop", 1: "length", 2: "length", 3: "stop", 4: "stop"}
+STOPS = {0: "stop", 1: "length", 2: "length", 3: "length", 4: "length"}    # (3, 4: before its end; at a stop string: Output.hit)
 STOPPED, CUT = 3, 4             # of them: by the server (stop), and that while a long prompt was read, which ended there
 SAVED = 5                       # after a request with SAVE
 NOT_THERE, NOT_WRITTEN, TOO_BIG = 4, 6, 7       # of the errors, those that such a request can have
+EXIT_HW = 3                     # the engine's status when the NPU failed or the GPU's driver did not answer (constants.s)
 NO_ROOM = 8                     # and one beside answers under way
 FIT, UNFIT = (1, 2), 3          # what became of the file of a request, "file" of the end: the prompt began with it, or memory
                                 # had as much; it was not fit to be used
@@ -215,11 +219,15 @@ class EngineGone(Exception):
 
 
 def lost(engine, why):
-    """What a thread does then: the server ends too, for whoever supervises both to start them anew. Not when it is just
-    being ended (Engine.leave): main() sees to that, nor when the engine is left as it is (Engine.lose)."""
+    """What a thread does then: the server ends too, for whoever supervises both to start them anew: with status 1, or
+    with the engine's own EXIT_HW, after which that should not be done. Not when it is just being ended (Engine.leave):
+    main() sees to that, nor when the engine is left as it is (Engine.lose)."""
     if not engine.leaving and not engine.stuck:
-        sys.stderr.write("engine gone: %s\n" % why)
-        os._exit(1)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            engine.p.wait(30)                   # (its memory goes back meanwhile)
+        hw = engine.p.returncode == EXIT_HW
+        sys.stderr.write("engine gone: %s%s\n" % (why, ", after a failure of the NPU or the GPU" if hw else ""))
+        os._exit(EXIT_HW if hw else 1)
 
 
 class ClientLeft(Exception):
@@ -278,6 +286,8 @@ class Going:
         self.part = False       # a question that is still being typed
         self.may = False        # its answer may go on beside others
         self.no = 0             # it does, by its talk's number
+        self.others = 0         # so many answers were beside it when it was sent
+        self.owed = self.told = False   # stop(): the engine is to be told once the request in its input has begun; it is told
         self.lost = None        # stop()'s timer
 
 
@@ -384,6 +394,7 @@ class Engine:
                 self.now = go
                 self.yields = go if yields else None
                 beside = go.may and (self.beside or self.waiting)
+                go.others = len(self.beside)
             self.write(REQ + struct.pack("<III", len(data), max_tokens, flags | (DRAW if draw else 0) |
                                          (JOIN if beside and not most else 0)) + draw + data + (JOIN_BYTE if beside and most else b""))
         if yields and self.waiting:
@@ -392,7 +403,7 @@ class Engine:
         try:
             while not go.ended:
                 try:
-                    ev = go.heard.get(timeout=0.25 if client and not go.begun and not left else None)
+                    ev = go.heard.get(timeout=0.25 if client and not left else None)
                 except queue.Empty:
                     left = has_left(client)
                     if left:
@@ -445,12 +456,14 @@ class Engine:
                 a, b = struct.unpack("<II", self.read(8))
                 go = self.now
                 if a == MAGIC_BEGINS:
-                    self.read(8)
+                    n_prompt, _ = struct.unpack("<II", self.read(8))
                     with self.count:
                         self.beside[b], self.now, go.no = go, None, b
+                        self.holds(b, go.talk, n_prompt)
                         asked = go.asked
                     if asked:                   # (that byte was for an answer that has its turn)
                         self.stop(go)
+                    self.owes()
                     go.heard.put(("beside",))
                     continue
                 if a == MAGIC_OF:
@@ -466,6 +479,8 @@ class Engine:
                             self.now = None
                         self.count.notify_all()
                     self.hurry(go)
+                if ev[0] != "token" and not go.no:
+                    self.owes()
                 go.heard.put(ev)
         except (EngineGone, OSError, struct.error, KeyError, AttributeError) as e:
             with self.count:                    # (the last three: out of step, which is as bad)
@@ -496,14 +511,10 @@ class Engine:
                 with self.count:
                     self.held = {"talks": talks, "tokens": tokens,
                                  "mib": (tokens * self.row_bytes + states * self.state_bytes) >> 20}
-                    self.used, go.talk.tokens = tokens + states * self.state, n_prompt + n_gen
-                    go.talk.when = time.monotonic()
+                    self.used = tokens + states * self.state
                     if b == CUT:                    # (what comes after that is not in the engine)
                         go.talk.marks = [m for m in go.talk.marks if m[1] <= n_prompt]
-                    self.known.pop(no, None)
-                    self.known[no] = go.talk
-                    while len(self.known) > 4 * max(self.talks, 1):
-                        del self.known[next(iter(self.known))]
+                    self.holds(no, go.talk, n_prompt + n_gen)
                     self.served += not go.part and b != CUT     # (a part of a question is no answer)
                     if n_prompt - cached >= 256:
                         self.speed = (n_prompt - cached) / max(t_prompt / 1e9, 0.001)
@@ -512,8 +523,20 @@ class Engine:
                             "cached_tokens": cached, "given_up": gone, "file": file, "talk": no, "rested_ms": rested})
         if a == MAGIC_ERROR:
             n_prompt, _ = struct.unpack("<II", self.read(8))
+            if b == NO_ROOM:                        # (it may have been read in the place of a talk, nobody says of which:
+                with self.count:                    # any but those whose answers go on)
+                    self.known = {no: t for no, t in self.known.items() if no in self.beside}
             return ("error", b, n_prompt)
         return ("token", a, self.read(b))
+
+    def holds(self, no, talk, tokens):
+        """The engine's talk of this number is this one from now on, whatever it was before (self.count held). To be said before
+        the next request can name it: at an answer's end, or when it goes on beside others."""
+        talk.tokens, talk.when = tokens, time.monotonic()
+        self.known.pop(no, None)
+        self.known[no] = talk
+        while len(self.known) > 4 * max(self.talks, 1):
+            del self.known[next(iter(self.known))]
 
     def goes_on(self, text):
         """-> the number of the talk that text goes on, and the marks that it
@@ -572,10 +595,10 @@ class Engine:
                             self.known.pop(no, None)
                         if not typed:
                             break
-                    if ev[:2] == ("error", NO_ROOM) and not typed:      # (once one of the others has ended)
-                        with self.count:
+                    if ev[:2] == ("error", NO_ROOM) and not typed:      # (once one of the others has ended: they may
+                        with self.count:                                # all have, since the engine said it)
                             full = len(self.beside)
-                        if full:
+                        if full or go.others:
                             break
                     if ev[0] == "beside":
                         turn.over()
@@ -661,18 +684,37 @@ class Engine:
         """Stops a request after its current token, or after the
         part of its prompt that runs. An engine that does not end it in LEFT_S
         from its first frame on is lost (lose): then run() raises EngineGone,
-        and nobody gets what it still had to say."""
+        and nobody gets what it still had to say. An answer beside others is
+        named by its talk's number. While the engine has a request that has not
+        begun, that one may get the number of an answer which has just ended,
+        and would be stopped in its place: until it has begun the stop is owed.
+        LEFT_S goes on meanwhile, and begins anew when the engine is told."""
         with self.count:
             go.asked = True
             self.hurry(go)
         try:
             with self.pen:
                 with self.count:
-                    no, over = go.no, self.now is not go and self.beside.get(go.no) is not go
-                if not over:
+                    no, over = go.no, self.now is not go and self.beside.get(go.no) is not go or go.told
+                    was, go.owed = go.owed, bool(no and self.now) and not over
+                    go.told = go.told or bool(no) and not over and not go.owed
+                    if was and go.told and go.lost:
+                        go.lost.cancel()
+                        go.lost = None
+                    if not over:
+                        self.hurry(go)
+                if not over and not go.owed:
                     self.write(STOP_ONE + struct.pack("<I", no) if no else STOP_BYTE)
         except EngineGone:
             self.lose()
+
+    def owes(self):
+        """The stops that are owed (reads: no request that has not begun is in the engine's input, and none can come before
+        this one's handler hears of its begin or its end)."""
+        with self.count:
+            owed = [go for go in self.beside.values() if go.owed]
+        for go in owed:
+            self.stop(go)
 
     def lose(self):
         """An engine that does not stop: it is killed, and the server ends (lost). Not when the driver of the NPU or the GPU
@@ -1824,6 +1866,9 @@ def main():
             if t is not threading.main_thread():
                 with contextlib.suppress(RuntimeError):     # (one that another thread is just starting)
                     t.join(max(t0 + 2 - time.monotonic(), 0))
+        if engine.p.returncode == EXIT_HW:          # (lost() leaves it to this)
+            sys.stderr.write("the engine ended after a failure of the NPU or the GPU\n")
+            sys.exit(EXIT_HW)
 
 
 if __name__ == "__main__":
