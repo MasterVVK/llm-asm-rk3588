@@ -58,6 +58,7 @@
 
         .text
         .global scr_open, scr_start, scr_on, scr_pen, scr_b, scr_act
+        .global scr_seen, scr_seen0, scr_fl
 
 // uint64 scr_open(float b s0) -> x0: --keep-script b: the table of the
 // vocabulary (0; 1: no memory)
@@ -297,6 +298,7 @@ scr_set:
         eor     w0, w0, w0, lsr #SEEN_BITS
         and     w0, w0, #((1 << SEEN_BITS) - 1)
         ADR_L   x9, scr_seen
+        ldr     x9, [x9]
         lsr     w10, w0, #6
         ldr     x11, [x9, w10, uxtw #3]
         lsr     x12, x11, x0
@@ -453,6 +455,7 @@ scr_start:
         ADR_L   x9, scr_nrec
         str     xzr, [x9]
         ADR_L   x9, scr_seen
+        ldr     x9, [x9]
         mov     x10, #(1 << (SEEN_BITS - 8))
 1:      stp     xzr, xzr, [x9], #16
         stp     xzr, xzr, [x9], #16
@@ -513,6 +516,7 @@ scr_on:
         str     xzr, [x9]
         ADR_L   x9, scr_rec
         ADR_L   x11, scr_seen
+        ldr     x11, [x11]
 1:      cbz     x10, 2f
         sub     x10, x10, #1
         ldr     w12, [x9, x10, lsl #2]
@@ -607,6 +611,7 @@ scr_pen:
         eor     w0, w0, w0, lsr #SEEN_BITS
         and     w0, w0, #((1 << SEEN_BITS) - 1)
         ADR_L   x9, scr_seen
+        ldr     x9, [x9]
         lsr     w10, w0, #6
         ldr     x11, [x9, w10, uxtw #3]
         lsr     x11, x11, x0
@@ -664,4 +669,12 @@ scr_st:   .skip 4                       // SS_*
 scr_prev: .skip 4                       // the SF_* of the token before the position
 scr_b:    .skip 4                       // f32: how much less
         .balign 64
-scr_seen: .skip 1 << (SEEN_BITS - 3)    // the words of the text, a bit each
+        .skip   16                      // (joint.s copies whole 16 bytes)
+        .balign 64
+scr_seen0: .skip 1 << (SEEN_BITS - 3)   // the words of the text, a bit each
+        .if     40 + 4 * (SPEC_BMAX - 1) * (WORD_MARKS + 3) + 12 > LN_SCRSZ || (1 << (SEEN_BITS - 3)) != SCR_SEENSZ
+        .error  "LN_SCR"
+        .endif
+        .data
+        .balign 8
+scr_seen: .quad scr_seen0                       // (joint.s: or an answer's own)

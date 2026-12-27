@@ -133,7 +133,7 @@ rest_look:
         str     x23, [sp, #48]
         mov     x12, #REST_BACK
         mov     x13, #REST_READ
-        cmp     x0, #SPEC_BMAX
+        cmp     x0, #MOE_SMALL          // (an answer's tokens, or several's)
         csel    x12, x12, x13, ls
         sub     x23, x10, x12           // a rest ends there
         mov     x19, x9

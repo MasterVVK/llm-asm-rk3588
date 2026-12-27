@@ -68,13 +68,16 @@
         .equ SRV_SAVE,  21                      // with, and with it: that is to be written
         .equ SRV_ONE,   22                      // that of a prompt read in parts of so many
                                                 // tokens, one a request
-        .equ SRV_FLAGS, 23                      // the bits of the flags that are in use
+        .equ SRV_JOIN,  23                      // that of an answer beside others (joint.s)
+        .equ SRV_FLAGS, 24                      // the bits of the flags that are in use
         .equ SRV_OUT,   4096                    // a token frame: ID, length, bytes
         .equ ROWS_KEPT, 512                     // rows_back: these tokens' rows stay
 
 
         .text
         .global _start, srv_entries, srv_save_slot, rows_free_ab, srv_same
+        .global spec_bufs, spec_setup, spec_chain_n, spec_mtp, spec_dmax, spec_gate1, spec_nd, srv_entries
+        .global srv_cut, srv_emit, srv_waits
 
         .macro FLAG sym, target
         mov     x0, x22
@@ -863,10 +866,11 @@ _start:
         ldr     x0, [x24, #O_SERVE]     // --serve: asked to stop between two
         cbz     x0, 391b                // parts, or to read only one, it ends the
         ADR_L   x9, srv_most            // prompt here: one token more, for its
-        ldr     x9, [x9]                // logits, then srv_stopped reads the byte
+        ldr     x9, [x9]                // logits (srv_stopped: srv_cut)
         cbnz    x9, 393f
-        bl      srv_waits
-        cbz     x0, 391b
+        bl      srv_asked
+        cmp     x0, #1
+        b.ne    391b
 393:    ldr     x23, [x24, #O_START]
         add     x23, x23, #1
         ADR_L   x9, srv_cut
@@ -1055,7 +1059,19 @@ _start:
 64:     mov     x27, x0                 // next token
         mov     x28, #0                 // n_gen
         mov     x26, x23                // pos
-        bl      lk_setup                // --lookup: its drafts a pass (lk_n)
+        ldr     x9, [x24, #O_SERVE]     // --serve: its answer beside others?
+        cbz     x9, 641f
+        ADR_L   x9, srv_hdr
+        ldr     w9, [x9, #12]
+        ubfx    x9, x9, #SRV_JOIN, #1
+        ADR_L   x10, srv_beside
+        ldr     x10, [x10]
+        orr     x9, x9, x10
+        cbz     x9, 641f
+        ADR_L   x9, srv_cut             // (stopped while it was read: as below)
+        ldr     x9, [x9]
+        cbz     x9, .Lsrv_join
+641:    bl      lk_setup                // --lookup: its drafts a pass (lk_n)
         // Each --serve request has its own draft counts and stage timings.
         ADR_L   x9, mtp_drafts
         str     xzr, [x9]
@@ -1883,7 +1899,12 @@ _start:
         //            holds, 3 text over SRV_TEXT_MAX bytes, 4 no k tokens to go
         //            on from or no such talk or state, or a file's name that is
         //            none, 5 a flag it does not know, 6 the file cannot be written,
-        //            7 it would have more than so many MiB), prompt tokens, 0
+        //            7 it would have more than so many MiB, 8 as many answers are
+        //            under way as there is place for), prompt tokens, 0
+        // With flags bit 23 (v7) the answer comes beside those of other requests,
+        // which may be sent while it is under way: joint.s has its frames.
+        // 'J' on stdin during an answer without that bit: it goes on so from
+        // there (the frame of joint.s that says it begins comes then).
         // A byte written to stdin during decode stops it after that token, one
         // during a long prompt of v6 and v7 after the part that runs (pr_part;
         // any byte but 'R': one that comes after the end is skipped).
@@ -1952,7 +1973,14 @@ _start:
         mov     x2, #32
         bl      sys_write_all
 .Lsrv_loop:
-        mov     x0, #0                  // up to the 'R' of a header (a stop
+        ADR_L   x9, jn_n                // answers under way: a token of each,
+        ldr     x9, [x9]                // until the next request comes (joint.s)
+        cbz     x9, 1f
+        bl      srv_waits
+        cbnz    x0, 1f
+        bl      jn_step
+        b       .Lsrv_loop
+1:      mov     x0, #0                  // up to the 'R' of a header (a stop
         ADR_L   x1, srv_hdr             // byte that came after the end is
         mov     x2, #1                  // dropped here)
         bl      sys_read_all
@@ -1960,7 +1988,19 @@ _start:
         b.ne    .Lsrv_exit              // stdin closed
         ADR_L   x9, srv_hdr
         ldrb    w10, [x9]
-        cmp     w10, #'R'
+        cmp     w10, #'X'               // 'X' and a talk's number: its answer stops
+        b.ne    2f
+        mov     x0, #0
+        ADR_L   x1, srv_hdr
+        mov     x2, #4
+        bl      sys_read_all
+        cmp     x0, #4
+        b.ne    .Lsrv_exit
+        ADR_L   x9, srv_hdr
+        ldr     w0, [x9]
+        bl      jn_stop
+        b       .Lsrv_loop
+2:      cmp     w10, #'R'
         b.ne    .Lsrv_loop
         mov     x0, #0
         add     x1, x9, #1
@@ -1969,6 +2009,8 @@ _start:
         cmp     x0, #15
         b.ne    .Lsrv_exit
         bl      rest_start
+        ADR_L   x9, srv_beside
+        str     xzr, [x9]
         ADR_L   x9, srv_hdr
         ldr     w10, [x9]
         movz    w11, #(SRV_MAGIC & 0xffff)
@@ -2068,7 +2110,40 @@ _start:
         ldr     x0, [x25, #CTX_MAX_SEQ]
         cmp     x23, x0
         b.hs    .Lsrv_err
-        ADR_L   x9, tp_little_off       // the prompt on every thread of the pool
+        ADR_L   x9, jn_n                // no talk left that is not busy, or, for one
+        ldr     x9, [x9]                // more answer beside them, no place, or a
+        ADR_L   x10, tk_n               // model or a build that has none
+        ldr     x10, [x10]
+        ADR_L   x11, srv_hdr
+        ldr     w11, [x11, #12]
+        mov     x1, #8
+        cbz     x9, 3f
+        tbnz    w11, #SRV_SAVE, 3f      // (a state that is there goes to a file:
+        cmp     x9, x10                 // it takes no room, and O_MAX_TOK is MiB)
+        b.hs    .Lsrv_err
+        ldr     x0, [x24, #O_MAX_TOK]
+        add     x0, x0, x23
+        ubfx    x1, x11, #SRV_JOIN, #1  // (its state is kept apart)
+        bl      tk_room
+        cmp     x0, #0
+        mov     x1, #8
+        b.eq    .Lsrv_err
+        ADR_L   x9, jn_n
+        ldr     x9, [x9]
+        ADR_L   x11, srv_hdr
+        ldr     w11, [x11, #12]
+        ADR_L   x10, tk_n
+        ldr     x10, [x10]
+3:      tbz     w11, #SRV_JOIN, 4f
+        cbz     x10, .Lsrv_err
+        cmp     x9, #JN_MAX
+        b.hs    .Lsrv_err
+        ldr     x12, [x25, #CTX_IS_Q4]
+        cbz     x12, .Lsrv_err
+        tbnz    w11, #SRV_SAVE, .Lsrv_err
+        tbnz    w11, #SRV_ONE, .Lsrv_err
+        tbnz    w11, #SRV_PART, .Lsrv_err
+4:      ADR_L   x9, tp_little_off       // the prompt on every thread of the pool
         str     xzr, [x9]
         bl      sys_clock_ns
         str     x0, [x24, #O_T0]
@@ -2113,6 +2188,30 @@ _start:
         cbz     x1, .Lprompt
         bl      npu_prompt_reset
         b       .Lprompt
+.Lsrv_join:                             // joint.s goes on with its answer
+        ldr     x9, [x24, #O_MTPSPEC]   // (srv_entries: does the MTP block draft?)
+        ADR_L   x10, mtp_on
+        ldr     x10, [x10]
+        cmp     x9, #0
+        csel    x10, x10, xzr, ne
+        ADR_L   x9, spec_mtp
+        str     x10, [x9]
+        ADR_L   x9, mtp_from            // its entries so far
+        ldr     x9, [x9]
+        sub     x10, x23, #1
+        cmp     x9, x10
+        csel    x9, x9, x10, lo
+        ADR_L   x10, srv_mfrom
+        str     x9, [x10]
+        mov     x6, #0
+        mov     x7, x23
+        bl      srv_join
+        cbz     x0, 1f
+.Lsrv_joined:
+        bl      srv_trim
+        b       .Lsrv_loop
+1:      mov     x1, #8                  // (no memory)
+        b       .Lsrv_err
 .Lsrv_save:
         ldr     w0, [x9, #8]            // MiB at most
         ADR_L   x9, tk_gone             // (no talk goes for it)
@@ -2184,7 +2283,31 @@ _start:
         bl      sys_write_all
         b       .Lsrv_loop
 .Lsrv_done:
-        bl      rest_ms                 // the rests of this request
+        ADR_L   x9, srv_beside          // stopped to go on beside others
+        ldr     x9, [x9]                // (joint.s), if there is more of it
+        cbz     x9, 2f
+        cmp     x21, #3
+        b.ne    2f
+        ADR_L   x9, srv_live_n          // the state after all but the last token
+        ldr     x7, [x9]
+        ADR_L   x9, srv_all_n
+        ldr     x9, [x9]
+        add     x10, x7, #1
+        cmp     x10, x9
+        b.ne    2f
+        mov     x21, #1
+        ldr     x9, [x24, #O_MAX_TOK]
+        cmp     x28, x9
+        b.hs    2f
+        mov     x21, #2
+        ldr     x9, [x25, #CTX_MAX_SEQ]
+        cmp     x7, x9
+        b.hs    2f
+        mov     x21, #3
+        mov     x6, x28
+        bl      srv_join
+        cbnz    x0, .Lsrv_joined
+2:      bl      rest_ms                 // the rests of this request
         mov     x12, #0xffffff
         cmp     x0, x12
         csel    x12, x0, x12, lo
@@ -3463,6 +3586,22 @@ srv_emit:
         ldp     x29, x30, [sp], #16
         ret
 
+// uint64 srv_join(uint64 generated x6, uint64 pos x7) -> x0: jn_join for the
+// request in work, x23-x28 as in main
+srv_join:
+        ADR_L   x9, g_npu_on
+        ldr     x5, [x9]
+        ADR_L   x9, tf_did
+        ldr     x9, [x9]
+        orr     x5, x5, x9, lsl #1
+        ADR_L   x9, srv_kept
+        ldr     x4, [x9]
+        add     x3, x24, #O_T0
+        ldr     x2, [x24, #O_MAX_TOK]
+        mov     x1, x27
+        mov     x0, x23
+        b       jn_join
+
 // uint64 srv_waits(void) -> 1 when a byte waits on stdin, or its end; 0 else
 srv_waits:
         stp     x29, x30, [sp, #-32]!
@@ -3484,19 +3623,50 @@ srv_waits:
 // client left, or a stop string of serve.py came out), which is read, or when the
 // prompt was stopped (srv_cut); 0 else
 srv_stopped:
+        ADR_L   x9, srv_cut
+        ldr     x9, [x9]
+        cbz     x9, srv_asked
+        mov     x0, #1                  // (the byte has been read)
+        ret
+
+// uint64 srv_asked(void) -> x0: what came on stdin while a request runs, which is
+// read: 0: nothing (or that an answer of joint.s stops: it does), 1: this one is to
+// stop, 2: 'J': its answer is to go on beside others (srv_beside; joint.s), if that
+// can be: else nothing
+srv_asked:
         stp     x29, x30, [sp, #-16]!
-        bl      srv_waits
-        cbz     x0, 8f
+1:      bl      srv_waits
+        cbz     x0, 9f
         mov     x0, #0
         ADR_L   x1, srv_byte            // (0 bytes at EOF: stopped as well)
         mov     x2, #1
         SYSCALL SYS_read
+        cmp     x0, #1
+        b.ne    8f
+        ADR_L   x9, srv_byte
+        ldrb    w9, [x9]
+        cmp     w9, #'J'
+        b.eq    2f
+        cmp     w9, #'X'
+        b.ne    8f
+        mov     x0, #0
+        ADR_L   x1, srv_x
+        mov     x2, #4
+        bl      sys_read_all
+        cmp     x0, #4
+        b.ne    8f
+        ADR_L   x9, srv_x
+        ldr     w0, [x9]
+        bl      jn_stop
+        b       1b
+2:      bl      jn_can
+        cbz     x0, 1b
+        ADR_L   x9, srv_beside
         mov     x0, #1
+        str     x0, [x9]
+        mov     x0, #2
         b       9f
-8:      ADR_L   x9, srv_cut
-        ldr     x9, [x9]
-        cmp     x9, #0
-        cset    x0, ne
+8:      mov     x0, #1
 9:      ldp     x29, x30, [sp], #16
         ret
 
@@ -3928,6 +4098,8 @@ srv_hdr:  .skip 16                      // a request's header
 srv_gpu0: .skip 24                      // gx_share, gx_check, gx_noat given at start
 srv_ids:  .skip 8                       // 1: the request's text is token IDs
 srv_rec:  .skip 64                      // ready, end and error frames
+srv_x:    .skip 8                       // srv_asked: the number after an 'X'
+srv_beside: .skip 8                     // 1: 'J' came: joint.s goes on with this answer
 srv_ts0:  .skip 16                      // timeout 0 of srv_stopped
 srv_byte: .skip 8
 srv_cut:  .skip 8                       // stopped between its parts: its tokens

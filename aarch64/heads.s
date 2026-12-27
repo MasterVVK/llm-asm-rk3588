@@ -157,7 +157,8 @@
         .equ    RS_SZ, 16
 
         .text
-        .global hq_open, hq_fill, hq_draft, hq_trunk
+        .global hq_off
+        .global hq_open, hq_fill, hq_draft, hq_trunk, hq_lanes
         .global hq_map, hq_nx, hq_nr, hq_ng, hq_nw
 
 // HQ_OFFS a, b: the scores \a, \b (u16) of 16 rows plus their offsets (f16 in
@@ -1722,7 +1723,7 @@ hq_draft:
 // next tokens after positions n - 1 .. n + m - 2 of the last q35_prefill (1 <=
 // m <= SPEC_BMAX) into hn_tok (mtp_sure_heads' place); dr: the drafts of the
 // first m - 1, their rows tried too (but not when the tokens are drawn: a seed
-// has one text, whatever the drafts are)
+// has one text, whatever the drafts are). The rows of position p are p - hq_off
 hq_trunk:
         stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
@@ -1735,6 +1736,9 @@ hq_trunk:
         ADR_L   x24, hq_x
         mov     x22, #0                         // each row's final mixer
 1:      add     x0, x20, x22
+        ADR_L   x9, hq_off
+        ldr     x9, [x9]
+        sub     x0, x0, x9
         bl      q4_pf_final
         ADR_L   x9, g_ctx
         ldr     x1, [x9, #CTX_BUF_X]
@@ -1785,6 +1789,105 @@ hq_trunk:
         add     x22, x22, #1
         cmp     x22, x21
         b.lo    1b
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+
+// void hq_lanes(uint64 m x0, answer *const *l x1, const uint64 *row x2): the next
+// tokens (LN_NEXT) of m answers (joint.s; 1 <= m <= SPEC_BMAX) after their tokens in
+// those rows of the pass: hq_trunk with a text, a position and settings for each. The
+// sweep's lists reach as far down as the widest needs. A wider one, like a draft's row
+// tried too, changes a token only where the codes miss the row that it should be
+hq_lanes:
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        ADR_L   x19, hq
+        mov     x20, x2
+        mov     x21, x0
+        mov     x23, x1
+        ADR_L   x24, hq_x
+        mov     x22, #0
+1:      ldr     x0, [x20, x22, lsl #3]          // each row's final mixer
+        add     x0, x0, #1
+        bl      q4_pf_final
+        ADR_L   x9, g_ctx
+        ldr     x1, [x9, #CTX_BUF_X]
+        ldr     x2, [x9, #CTX_DIM]
+        ldr     x0, [x19, #HQ_XF]
+        mul     x10, x2, x22
+        add     x0, x0, x10, lsl #2
+        lsl     x2, x2, #2
+        bl      mtp_copy
+        add     x10, x24, x22, lsl #6
+        mov     x9, #-1
+        str     x9, [x10, #HX_DR]
+        add     x22, x22, #1
+        cmp     x22, x21
+        b.lo    1b
+        mov     x9, #0                          // drawn, any of them? How far?
+        movi    v0.2s, #0
+        mov     x10, #0
+2:      ldr     x11, [x23, x10, lsl #3]
+        ldr     x12, [x11, #(LN_SMP + SMP_SZ + 16)]
+        orr     x9, x9, x12
+        ldp     s1, s2, [x11, #(LN_SMP + SMP_SZ + 32)]
+        fadd    s1, s1, s2
+        fmax    s0, s0, s1
+        add     x10, x10, #1
+        cmp     x10, x21
+        b.lo    2b
+        ADR_L   x10, smp_on
+        str     x9, [x10]
+        ADR_L   x10, smp_span
+        movi    v1.2s, #0
+        stp     s0, s1, [x10]
+        mov     x0, x21
+        mov     x1, #0
+        bl      hq_heads
+        mov     x22, #0
+3:      ldr     x0, [x23, x22, lsl #3]
+        bl      jn_in                           // its settings and text
+        ldr     x9, [x23, x22, lsl #3]
+        ldr     x0, [x9, #LN_P]
+        add     x20, x0, #1                     // the token's position
+        mov     x0, x20
+        bl      scr_on
+        ADR_L   x9, smp_on
+        ldr     x9, [x9]
+        cbz     x9, 4f
+        mov     x0, x22
+        mov     x1, x20
+        bl      hq_drawn
+        b       6f
+4:      ldr     w0, [x24, #HX_ROW]              // the largest logit's
+        tbnz    w0, #31, 5f                     // (none: no list for it either)
+        bl      scr_pen
+        mov     x9, x0
+        ldr     w0, [x24, #HX_ROW]
+        cbz     x9, 6f
+        mov     x0, x22
+        mov     x1, x20
+        ADR_L   x9, scr_b
+        ldr     s0, [x9]
+        bl      hq_again
+        b       6f
+5:      ldr     x1, [x19, #HQ_XF]
+        ldr     x9, [x19, #HQ_DIM]
+        mul     x9, x9, x22
+        add     x1, x1, x9, lsl #2
+        bl      mtp_full_head
+6:      ldr     x9, [x23, x22, lsl #3]
+        str     x0, [x9, #LN_NEXT]
+        mov     x0, x9
+        bl      jn_out
+        add     x24, x24, #HX_SZ
+        add     x22, x22, #1
+        cmp     x22, x21
+        b.lo    3b
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
@@ -1891,6 +1994,7 @@ hq_qmax:    .single 127.0, 63.0         // a table entry at most: two in a byte
         .bss
         .balign 64
 hq:         .skip HQ_SZ
+hq_off:     .skip 8                     // hq_trunk: a position less its row (joint.s)
 hq_map:     .skip 8                     // the file (0: none)
 hq_nx:      .skip 8                     // --mtp-stats: x, rows scored by all
 hq_nr:      .skip 8                     // their codes, rows with

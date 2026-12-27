@@ -135,7 +135,7 @@
         .equ WTI_SH,            2               // the mixers, the shared expert, O
         .equ WTI_O,             3
         .equ HC,                4               // streams of the residual
-        .equ MOE_SMALL,         5               // tokens of a pass whose experts run
+        .equ MOE_SMALL,         8               // tokens of a pass whose experts run
                                                 // as decode's (moe_few; --mtp-spec)
         .equ PLE_RING,          10              // PLE convolution history (taps at -9 .. 0)
         .equ SPEC_DMAX,         4               // --mtp-spec: drafts of a pass, at most
@@ -373,7 +373,57 @@
         .equ TK_ASKED,  (TK_TOKS + 88)          // tk_asked of its last prompt
         .equ TK_COMMON, (TK_TOKS + 96)          // its tokens that the prompt begins with
         .equ TK_LATER,  (TK_TOKS + 104)         // srv_later
-        .equ TK_SZ,     (TK_TOKS + 112)
+        .equ TK_BUSY,   (TK_TOKS + 112)         // joint.s answers it now: the tokens
+                                                // that it may take in all; else 0
+        .equ TK_SZ,     (TK_TOKS + 128)
+
+// --- Several answers at once (joint.s) ---
+        .equ JN_MAX,    MOE_SMALL               // answers in one pass at most
+        .equ JN_DMAX,   3                       // drafts of an answer in a pass at most
+        .equ JN_MHN,    256                     // rows of streams kept for one
+        .equ LN_NO,     0                       // an answer's record: its talk's number
+                                                // (0: none), its record and its
+        .equ LN_REC,    8                       // rows, as TK_*
+        .equ LN_K,      16
+        .equ LN_V,      24
+        .equ LN_QK,     32
+        .equ LN_ST,     40                      // its state, laid out as a snapshot
+        .equ LN_TOKS,   48                      // the text's tokens, u32
+        .equ LN_P,      56                      // the position of the one to run next
+        .equ LN_N,      64                      // the prompt's tokens, the answer's
+        .equ LN_GEN,    72                      // so far and at most
+        .equ LN_MOST,   80
+        .equ LN_T0,     88                      // ns: the request's start, its prompt's
+        .equ LN_T1,     96                      // end
+        .equ LN_KEPT,   104                     // tokens of the prompt that were not run
+        .equ LN_FULL,   112                     // 1: its tokens by the whole head
+        .equ LN_NEXT,   120                     // the token chosen last
+        .equ LN_SEEN,   128                     // its scr_seen
+        .equ LN_NPU,    136                     // the end frame's bits of the prompt
+        .equ LN_SMP,    144                     // sample.s: smp_cfg .. smp_val
+        .equ LN_SMPSZ,  80
+        .equ LN_SCR,    (LN_SMP + LN_SMPSZ)     // script.s: scr_act .. scr_end
+        .equ LN_SCRSZ,  1072
+        .equ LN_ROW,    (LN_SCR + LN_SCRSZ)     // its rows of this pass: the first, how
+        .equ LN_CNT,    (LN_ROW + 8)            // many (its token, then its drafts)
+        .equ LN_MT,     (LN_ROW + 16)           // 1: the MTP block drafts for it
+        .equ LN_ND,     (LN_ROW + 24)           // the drafts of its next pass
+        .equ LN_DR,     (LN_ROW + 32)           // [JN_DMAX], u64
+        .equ LN_OUT,    (LN_DR + 8 * JN_DMAX)   // the pass's tokens [JN_DMAX + 1], and how
+        .equ LN_A,      (LN_OUT + 8 * JN_DMAX + 8) // many drafts were right
+        .equ LN_PEND,   (LN_A + 8)              // dn_pend, dn_hsrc, dn_dlt, dn_rbuf of its
+        .equ LN_HSRC,   (LN_A + 16)             // own (q35.s: --mtp-spec's passes)
+        .equ LN_DLT,    (LN_A + 24)
+        .equ LN_RB,     (LN_DLT + 8 * JN_DMAX)
+        .equ LN_SL,     (LN_RB + 8)             // the rings' slots that drafts write over
+        .equ LN_MH,     (LN_RB + 16)            // the streams [JN_MHN] of its positions from
+        .equ LN_E0,     (LN_RB + 24)            // LN_E0 on; the first entry that the MTP
+        .equ LN_E,      (LN_RB + 32)            // block lacks; those that its last drafts
+        .equ LN_CST,    (LN_RB + 40)            // made (mtp_csteps)
+        .equ LN_MR,     (LN_RB + 48)            // the MTP block's raw keys' ring
+        .equ LN_END,    (LN_RB + 56)
+        .equ LN_SZ,     ((LN_END + 15) & ~15)
+        .equ SCR_SEENSZ, (1 << 19)              // script.s: the bytes of scr_seen0
 
 // --- Runtime context (g_ctx) ---
         .equ CTX_MMAP_BASE,     0

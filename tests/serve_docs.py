@@ -39,7 +39,7 @@ def engine():
             b += c
         return b
     row, snap, piece_s = (1, 1, 0) if "FAKE_SMALL" in os.environ else (ROW, SNAP, PIECE_S)
-    o.write(struct.pack("<8I", READY, 248320, 65536, 0, 0, talks << 16 | 23 << 8 | 4, row, snap)); o.flush()
+    o.write(struct.pack("<8I", READY, 248320, 65536, 0, 0, talks << 16 | 24 << 8 | 4, row, snap)); o.flush()
     zone = os.environ.get("FAKE_ZONE")
     had, no = {}, 0                 # number: [its text, the lengths that it has states after]; the one used last at the end
     while True:

@@ -9,9 +9,12 @@ mappings, open files, threads.
 Nothing may grow: the most of the second half of the rounds is no more than that of the first (after WARM rounds), but for SLACK
 MiB of memory. Every request gets the status that it has to, and a question that comes again gets the answer of its first time
 (with --npu only when as many of its tokens were not run again: its passes are the same then). What is typed has to be read
-ahead of the question. The last line says how many answers were compared with an earlier one, and how much was read ahead.
+ahead of the question. The last line says how many answers were compared with an earlier one, and how much was read ahead, and
+with --together how many answers at most went on beside each other.
 
-ROUNDS (20), or HOURS; WARM (5); WORDS (12): words of a question; ANSWER (6): tokens of an answer; SLACK (16)."""
+ROUNDS (20), or HOURS; WARM (5); WORDS (12): words of a question; ANSWER (6): tokens of an answer; SLACK (16). For --together:
+AT_ONCE (2; 4 or more): questions at once, one of them about the document, one of a reader who leaves; SIDE (as ANSWER): tokens of
+their answers; GAP (0): seconds between two of them at most."""
 import http.client, json, os, random, signal, subprocess, sys, threading, time
 
 env = lambda k, v: type(v)(os.environ.get(k) or v)
@@ -20,8 +23,9 @@ STOCK = ("станок масло давление клапан насос пр�
          "много деталь размер 12 340 DN50 после пуска нельзя report открыть 温度 левый правый срок паспорт ремонт сколько").split()
 DOC = "Паспорт насоса НК-12. " + " ".join(f"Пункт {i}: деталь {i * 7} проверять раз в {i + 2} дня, давление не выше {i + 3} атм." for i in range(1, 9))
 opt = lambda name, default=None: sys.argv[sys.argv.index(name) + 1] if name in sys.argv else default
+AT_ONCE, SIDE, GAP = env("AT_ONCE", 2), env("SIDE", ANSWER), env("GAP", 0.0)
 PORT, KEY, DOCS, NPU = int(opt("--port", 8095)), opt("--api-key"), opt("--docs"), "--npu" in sys.argv
-bad = asked = again = typed = ahead = 0
+bad = asked = again = typed = ahead = most = 0
 first = {}                                                          # the answer to each question, by what it is and where it began
 lock = threading.Lock()
 
@@ -32,10 +36,10 @@ def wrong(what):
     print("WRONG", what, flush=True)
 
 
-def ask(how, path, body=None, want=200):
+def ask(how, path, body=None, want=200, count=1):
     """-> the answer's object; body: an object, or the bytes as they go"""
     global asked
-    with lock: asked += 1
+    with lock: asked += count
     c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=3600)
     try:
         b = body if body is None or isinstance(body, bytes) else json.dumps(body).encode()
@@ -97,6 +101,7 @@ user, system = (lambda t: {"role": "user", "content": t}), {"role": "system", "c
 
 
 def round_(n):
+    global most
     r = random.Random(n % 5)                                        # (the texts of five rounds)
     words = lambda k=WORDS: " ".join(r.choice(STOCK) for _ in range(k))
     chat([user("Сколько будет семь умножить на восемь?")])
@@ -114,9 +119,16 @@ def round_(n):
     q = words()
     read = tuple(typing([user(q[:k])]) for k in (len(q) // 3, 2 * len(q) // 3))
     chat([user(q)], how=read)
-    two = [threading.Thread(target=chat, args=([user(words())],)) for _ in range(2)]
-    for t in two: t.start()
-    for t in two: t.join()
+    side = [threading.Thread(target=chat, args=([user(words())],), kwargs={"max_tokens": SIDE}) for _ in range(2)]
+    if AT_ONCE > 2:                                                 # (--together: beside each other, some seconds apart)
+        side += [threading.Thread(target=leave, args=([user(words())],)), threading.Thread(target=chat, args=([system, user(words())],), kwargs={"max_tokens": SIDE})]
+        side += [threading.Thread(target=chat, args=([user(words())],), kwargs={"max_tokens": 2 * SIDE}) for _ in range(4, AT_ONCE)]
+    for t in side:
+        t.start()
+        time.sleep(GAP * r.random())
+    while any(t.is_alive() for t in side):
+        if AT_ONCE > 2: most = max(most, ask("GET", "/health", count=0).get("beside", 0))
+        time.sleep(0.2)
     ask("POST", "/v1/chat/completions", b'{"messages": [', 400)
     ask("POST", "/v1/chat/completions", {"messages": "x"}, 400)
     ask("POST", "/v1/chat/completions", {"messages": [user("слово " * 300000)]}, 400)
@@ -166,12 +178,13 @@ def main():
                 a, b = (max(x[who][k] for x in part) for part in (rows[:half], rows[half:]))
                 if b > a + slack: wrong(f"{name} holds more and more: {a:.1f}, then {b:.1f} {what}")
         if typed and not ahead: wrong("nothing of what was typed was read ahead of its question")
+        if AT_ONCE > 2 and most < 2: wrong(f"{most} answers beside each other at most")
         p.send_signal(signal.SIGTERM)
         if p.wait(120) not in (0, -signal.SIGTERM): wrong(f"the server ended with {p.returncode}")
     finally:
         if p.poll() is None: p.kill()
     print(f"SOAK_DONE rounds {n} requests {asked} questions {len(first)} wrong {bad}; compared with an earlier answer {again}, "
-          f"typed {typed}, of these read ahead {ahead}")
+          f"typed {typed}, of these read ahead {ahead}" + (f"; up to {most} answers beside each other" if AT_ONCE > 2 else ""))
     return bool(bad)
 
 

@@ -87,6 +87,17 @@
         bl      tp_for
         .endm
 
+        .macro  JN_FIRST                // several answers' rows (joint.s): the
+        ADR_L   x9, jn_on               // mixer runs for each on its own state,
+        ldr     x9, [x9]                // x25 its position, x26 its tokens
+        cbz     x9, 98f
+        mov     x0, x24
+        bl      jn_first
+        mov     x25, x0
+        mov     x26, x1
+98:
+        .endm
+
 // uint32 q35_validate(const void *hdr x0, uint64 size x1) -> w0 = 0, or 1:
 // the fields of an .asmbin v6 after moe_validate: the shapes the kernels
 // below assume (key and value head dims 128, 4 taps, value heads even and a
@@ -1082,7 +1093,11 @@ q35_prefill:
         ldr     x0, [sp, #QF_TOKS]
         mov     x1, x20                         // v7: the n-gram table's rows
         ldr     x2, [sp, #QF_START]             // of the prompt asked for by a
-        bl      q4_pf_ple_prefetch              // thread of their own
+        ADR_L   x9, jn_on                       // thread of their own (joint.s has
+        ldr     x9, [x9]                        // asked for its tokens')
+        cmp     x9, #0
+        csel    x0, x0, xzr, eq
+        bl      q4_pf_ple_prefetch
         ldr     x0, [sp, #QF_TOKS]
         ldr     x2, [sp, #QF_LOGITS]
         ldr     x3, [sp, #QF_PASS]
@@ -1170,7 +1185,10 @@ q35_prefill:
         ldr     x0, [x19, #CTX_NKH]
         str     x0, [x28, #QP_NKH]
         ldr     x9, [sp, #QF_START]             // the DeltaNet slots from zero
-        cbnz    x9, 3f                          // (at start 0)
+        ADR_L   x10, jn_on                      // (at start 0; not the rows of
+        ldr     x10, [x10]                      // several answers: joint.s)
+        orr     x9, x9, x10
+        cbnz    x9, 3f
         bl      dn_slot_bytes
         mov     x23, x0
         mov     x24, #0
@@ -1386,8 +1404,13 @@ q35_prefill:
         ADR_L   x9, fl_hold                     // (its matmul waited for in place)
         mov     x10, #1
         str     x10, [x9]
-        bl      q4_pf_ple
-        ADR_L   x9, fl_hold
+        ADR_L   x9, jn_on                       // (each token another text's)
+        ldr     x9, [x9]
+        cbz     x9, 821f
+        bl      q4_pf_plej
+        b       822f
+821:    bl      q4_pf_ple
+822:    ADR_L   x9, fl_hold
         str     xzr, [x9]
         cbnz    x0, .Lqp_npu_err
         add     x9, x25, x26                    // after the last pass, the GPU's
@@ -1457,8 +1480,9 @@ q35_prefill:
 .Lqp_mix:
         MPROF   16
         ldr     x0, [x27, #D_KIND]
-        cbnz    x0, .Lqp_attn
+        cbnz    x0, .Lqp_attnj
         QP_DNBA                                 // DeltaNet: b, a, the gates (with
+        JN_FIRST
 .Lqp_dn:                                        // the NPU while it ran the fused
         ADR_L   x0, dnb_conv_item               // projection), the convolution,
         ldr     x1, [x19, #CTX_NKH]             // the L2 norms
@@ -1484,6 +1508,8 @@ q35_prefill:
         bl      dnr_save
 3:      MPROF   18
         b       .Lqp_out
+.Lqp_attnj:
+        JN_FIRST
 .Lqp_attn:
         mov     x0, x24                         // the pass's scores on the GPU?
         mov     x1, x25                         // (gpux.s: qa_item writes K' and
@@ -1571,11 +1597,15 @@ q35_prefill:
         ldr     x0, [x28, #QP_DNB]
         ldr     x1, [x28, #QP_ROW]
         stp     x0, x1, [x9]
+        ADR_L   x9, jn_on                       // (never several answers' rows)
+        ldr     x9, [x9]
+        cbnz    x9, 3f
         mov     x0, x24                         // with the GPU (gxattn.s), or
         mov     x1, x26
         mov     x2, x25
         bl      ga_pass
         cbnz    x0, 2f
+3:
         str     xzr, [sp, #QF_SAVE_N]           // the threads alone
 1:      ldr     x3, [sp, #QF_SAVE_N]
         mov     x0, x24
@@ -1722,7 +1752,18 @@ q35_prefill:
         ADR_L   x9, ap_qsrc
         str     xzr, [x9]
 .Lqp_out:
-        ADR_L   x9, fb_npu
+        ADR_L   x9, jn_on                       // several answers' rows: the next
+        ldr     x9, [x9]                        // one's, then all of them again
+        cbz     x9, 141f
+        mov     x0, x24
+        bl      jn_next
+        mov     x25, x0
+        mov     x26, x1
+        cbz     x2, 141f
+        ldr     x0, [x27, #D_KIND]
+        cbz     x0, .Lqp_dn
+        b       .Lqp_attn
+141:    ADR_L   x9, fb_npu
         ldr     x9, [x9]
         cbnz    x9, .Lqp_npu_out
         ADR_L   x0, dnb_q_item                  // buf_batt (gated) into the slots
@@ -2234,6 +2275,177 @@ q35_prefill:
         bl      write_cstr
         mov     x0, #1
         b       sys_exit_group
+
+// jn_first(uint64 layer x0) -> x0, x1; jn_next(uint64 layer x0) -> x0, x1, x2:
+// a pass whose jn_on rows are of jn_na answers, each one's next token, then its
+// drafts: LN_CNT rows from LN_ROW on (joint.s: jn_al,
+// LN_*). What a layer does alike for all of them, by the rows of the pass, runs
+// once: the mixers, the fused projection, DeltaNet's b, a and gates, O, the
+// MLP. What reads a text's state runs for one answer after the other, as a pass of
+// its own whose row 0 is that answer's: the pointers to the rows (qp, buf_bx,
+// buf_bxb, buf_batt), its K and V, its blocks' keys and their ring, its DeltaNet
+// slots, its position. x0: the position, x1: the tokens. jn_next: x2 = 1, or 0
+// after the last one, with everything as before jn_first. Leaf, x2-x17, v0-v3.
+        .global jn_first, jn_next
+jn_first:
+        ADR_L   x9, g_ctx
+        ADR_L   x10, jn_sv
+        ADR_L   x11, qp
+        ldp     x12, x13, [x11, #QP_S]          // (and QP_DNB)
+        stp     x12, x13, [x10]
+        .set    jn_o, 16
+        .irp    f, BX, BXB, BATT, K_CACHE, V_CACHE, DN
+        ldr     x12, [x9, #CTX_BUF_\f]
+        str     x12, [x10, #jn_o]
+        .set    jn_o, jn_o + 8
+        .endr
+        ADR_L   x12, qsa_ring
+        ldr     x12, [x12]
+        ADR_L   x13, qsa_pk
+        ldr     x13, [x13, x0, lsl #3]
+        stp     x12, x13, [x10, #64]
+        ADR_L   x12, dn_rbuf
+        ldr     x12, [x12]
+        str     x12, [x10, #80]
+        ADR_L   x12, jn_i
+        str     xzr, [x12]
+jn_put:
+        ADR_L   x9, g_ctx
+        ADR_L   x10, jn_sv
+        ADR_L   x11, qp
+        ADR_L   x12, jn_i
+        ldr     x12, [x12]                      // the answer
+        ADR_L   x14, jn_al
+        ldr     x14, [x14, x12, lsl #3]         // its record
+        ldr     x12, [x14, #LN_ROW]             // its first row
+        ldr     x15, [x10, #8]                  // the rows from its own on
+        ldr     x16, [x11, #QP_ROW]
+        madd    x15, x12, x16, x15
+        str     x15, [x11, #QP_DNB]
+        ldr     x17, [x9, #CTX_DIM]
+        lsl     x17, x17, #2
+        ldp     x15, x16, [x10, #16]
+        madd    x15, x12, x17, x15
+        madd    x16, x12, x17, x16
+        str     x15, [x9, #CTX_BUF_BX]
+        str     x16, [x9, #CTX_BUF_BXB]
+        ldr     x17, [x9, #CTX_Q_DIM]
+        lsl     x17, x17, #2
+        ldr     x15, [x10, #32]
+        madd    x15, x12, x17, x15
+        str     x15, [x9, #CTX_BUF_BATT]
+        ldp     x15, x16, [x14, #LN_K]          // its caches
+        str     x15, [x9, #CTX_BUF_K_CACHE]
+        str     x16, [x9, #CTX_BUF_V_CACHE]
+        ldr     x15, [x10, #72]                 // the layer's blocks' keys, if any
+        cbz     x15, 1f
+        ADR_L   x16, tk_qkb
+        ldr     x16, [x16]
+        sub     x15, x15, x16
+        ldr     x16, [x14, #LN_QK]
+        add     x15, x15, x16
+        ADR_L   x16, qsa_pk
+        str     x15, [x16, x0, lsl #3]
+1:      ldr     x15, [x14, #LN_ST]              // its state
+        str     x15, [x9, #CTX_BUF_DN]
+        ADR_L   x16, g_dn_off
+        ldr     x16, [x16, x0, lsl #3]
+        add     x16, x16, x15
+        str     x16, [x11, #QP_S]
+        ldr     x17, [x10, #64]
+        cbz     x17, 2f                         // (no indexer)
+        ADR_L   x16, g_dn_bytes
+        ldr     x16, [x16]
+        add     x15, x15, x16
+        ADR_L   x17, qsa_ring
+        str     x15, [x17]
+2:      ldr     x13, [x11, #QP_GATE]            // DeltaNet: the gates of its rows
+        cbnz    x13, 4f                         // into the first ones (the others'
+        cbz     x12, 4f                         // before them are done with)
+        ADR_L   x15, qp_gates
+        add     x16, x15, x12, lsl #9
+        ldr     x17, [x14, #LN_CNT]
+        lsl     x17, x17, #9
+3:      ldp     q0, q1, [x16], #32
+        stp     q0, q1, [x15], #32
+        subs    x17, x17, #32
+        b.ne    3b
+4:      ldr     x1, [x14, #LN_CNT]              // its drafts: what the last ones owe
+        add     x13, x14, #LN_PEND
+        ldp     x15, x16, [x13]                 // its state, the sets of slots for
+        ADR_L   x13, dn_pend                    // those of now, their records
+        str     x15, [x13]
+        ADR_L   x13, dn_hsrc
+        str     x16, [x13]
+        sub     x16, x1, #1
+        orr     x15, x15, x16
+        ADR_L   x13, dn_delta
+        str     x15, [x13]
+        ADR_L   x13, dn_dlt
+        .set    jn_o, 0
+        .rept   JN_DMAX
+        ldr     x15, [x14, #(LN_DLT + jn_o)]
+        str     x15, [x13, #jn_o]
+        .set    jn_o, jn_o + 8
+        .endr
+        ldr     x15, [x14, #LN_RB]
+        ADR_L   x13, dn_rbuf
+        str     x15, [x13]
+        ldr     x0, [x14, #LN_P]
+        mov     x2, #1
+jn_at:                                          // x0, x1 as the pass's
+        ADR_L   x11, qp
+        str     x0, [x11, #QP_POS0]
+        str     x1, [x11, #QP_B]
+        ADR_L   x11, g_mm_b
+        str     x1, [x11]
+        ADR_L   x11, tp_ab_b
+        str     x1, [x11]
+        ADR_L   x11, tp_pos
+        str     x0, [x11]
+        ret
+jn_next:
+        ADR_L   x12, jn_i
+        ldr     x13, [x12]
+        add     x13, x13, #1
+        str     x13, [x12]
+        ADR_L   x9, jn_na
+        ldr     x9, [x9]
+        cmp     x13, x9
+        b.lo    jn_put
+        ADR_L   x9, g_ctx
+        ADR_L   x10, jn_sv
+        ADR_L   x11, qp
+        ldp     x12, x13, [x10]
+        stp     x12, x13, [x11, #QP_S]
+        .set    jn_o, 16
+        .irp    f, BX, BXB, BATT, K_CACHE, V_CACHE, DN
+        ldr     x12, [x10, #jn_o]
+        str     x12, [x9, #CTX_BUF_\f]
+        .set    jn_o, jn_o + 8
+        .endr
+        ldp     x12, x13, [x10, #64]
+        ADR_L   x14, qsa_ring
+        str     x12, [x14]
+        ADR_L   x14, qsa_pk
+        str     x13, [x14, x0, lsl #3]
+        ldr     x12, [x10, #80]
+        ADR_L   x14, dn_rbuf
+        str     x12, [x14]
+        ADR_L   x14, dn_delta
+        str     xzr, [x14]
+        ADR_L   x14, dn_pend
+        str     xzr, [x14]
+        ADR_L   x14, dn_hsrc
+        str     xzr, [x14]
+        ADR_L   x14, jn_on
+        ldr     x1, [x14]
+        mov     x0, #0
+        mov     x2, #0
+        b       jn_at
+        .if     QP_DNB != QP_S + 8 || LN_HSRC != LN_PEND + 8
+        .error  "jn_first: qp"
+        .endif
 
 // uint64 qp_even(uint64 n x0, uint64 most x1) -> x0: the tokens of a pass when
 // n tokens run in passes of equal size, up to `most` (n or `most` 0: 0). Leaf,
@@ -4818,6 +5030,8 @@ qp_rby: .quad   qp_rby0, qp_rby1, qp_rby2
         .p2align 6
 g_dn_off: .skip 8 * MAX_LAYERS                  // DeltaNet slot of layer l (bytes)
 g_dn_bytes: .skip 8                             // the bytes of all slots
+jn_sv:    .skip 88                              // jn_first: what jn_next puts back
+jn_i:     .skip 8                               // the answer whose turn it is
 dn_pend:  .skip 8                               // --mtp-spec: the drafts taken whose
                                                 // updates the trunk's S lacks
 dn_hsrc:  .skip 8                               // the last one's set of slots minus

@@ -3025,6 +3025,172 @@ q4_pf_ple:
         ldp     x29, x30, [sp], #96
         ret
 
+// uint64 q4_pf_plej(void) -> x0 = 0: q4_pf_ple for a pass whose rows are one token
+// each of several answers (joint.s): e, keys and values of all of them at once
+// (each row of the weights read once), the gates, then the convolution over each
+// one's own ring, which gets its row. The threads alone
+        .global q4_pf_plej
+q4_pf_plej:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        ADR_L   x19, g_ctx
+        ADR_L   x20, q4pp
+        ldr     x22, [x19, #CTX_MMAP_BASE]
+        ldr     x21, [x19, #CTX_DESC7]
+        ldr     w10, [x22, #HDR7_PLE]
+        add     x21, x21, x10, lsl #7
+        str     x21, [x20, #PP_D7]
+        str     xzr, [x20, #PP_NPU]
+        str     xzr, [x20, #PP_POS0]
+        str     xzr, [x20, #PP_G]
+        stp     xzr, xzr, [x20, #PP_GN]
+        ldr     x9, [x19, #CTX_BUF_MH]
+        str     x9, [x20, #PP_HROW]
+        ADR_L   x0, q4_pej_item
+        ADR_L   x1, jn_on
+        ldr     x1, [x1]
+        bl      tp_for
+        .irp    m, 0, 1                         // keys, values
+        ldr     x0, [x21, #(D7_PK + 8 * \m)]
+        add     x0, x0, x22
+        ldr     x1, [x19, #CTX_BUF_BPE]
+        ldr     x4, [x19, #CTX_DIM]
+        .if     \m
+        ldr     x2, [x19, #CTX_BUF_BPV]
+        mov     x3, x4
+        .else
+        ldr     x2, [x19, #CTX_BUF_BHG]
+        lsl     x3, x4, #2
+        .endif
+        ADR_L   x5, jn_on
+        ldr     x5, [x5]
+        bl      q4_bmm
+        .endr
+        ADR_L   x0, q4_pg_item
+        ADR_L   x1, jn_on
+        ldr     x1, [x1]
+        bl      tp_for
+        ADR_L   x0, q4_pcj_item
+        ADR_L   x1, jn_on
+        ldr     x1, [x1]
+        bl      tp_for
+        mov     x0, #0
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+        .if     D7_PV != D7_PK + 8
+        .error  "q4_pf_plej: keys, values"
+        .endif
+
+// void q4_pej_item(uint64 r x0): e of row r's token into its row of buf_bpe
+q4_pej_item:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x12, g_ctx
+        ldr     x14, [x12, #CTX_DIM]
+        mul     x14, x14, x0
+        ldr     x3, [x12, #CTX_BUF_BPE]
+        add     x3, x3, x14, lsl #2
+        ADR_L   x9, jn_l
+        ldr     x9, [x9, x0, lsl #3]
+        ADR_L   x10, jn_rt                      // (its t-th row)
+        ldr     x10, [x10, x0, lsl #3]
+        ldp     x0, x1, [x9, #LN_TOKS]          // (and LN_P)
+        add     x1, x1, x10
+        bl      q4_ctx_at
+        bl      q4_e
+        ldp     x29, x30, [sp], #16
+        ret
+
+// void q4_pcj_item(uint64 r x0): q4_pc_item for row r, at its answer's position p
+// over its ring, whose slot of p gets the row after it
+q4_pcj_item:
+        stp     x29, x30, [sp, #-80]!
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        ADR_L   x19, g_ctx
+        mov     x20, x0
+        ldr     x7, [x19, #CTX_DIM]
+        lsl     x6, x7, #4                      // a row's bytes
+        ADR_L   x9, jn_l
+        ldr     x9, [x9, x20, lsl #3]
+        ldr     x10, [x9, #LN_P]
+        ADR_L   x21, jn_rt
+        ldr     x21, [x21, x20, lsl #3]         // its t-th row
+        add     x10, x10, x21
+        ldr     x15, [x9, #LN_ST]               // the ring in its state
+        ADR_L   x11, g_dn_bytes
+        ldr     x11, [x11]
+        add     x15, x15, x11
+        ldr     x11, [x19, #CTX_N_LAYERS]
+        add     x15, x15, x11, lsl #12
+        mov     x11, #PLE_RING
+        add     x10, x10, #(4 * PLE_RING)       // (before the text: a slot of zeros)
+        mov     x12, #9                         // the rows of p - 9, p - 6, p - 3
+        add     x14, sp, #48
+1:      sub     x13, x10, x12
+        udiv    x16, x13, x11
+        msub    x13, x16, x11, x13
+        madd    x13, x13, x6, x15
+        str     x13, [x14], #8
+        subs    x12, x12, #3
+        b.ne    1b
+        ldr     x13, [x9, #LN_ND]               // p - 9's slot is the next draft's:
+        cmp     x21, x13                        // from what was kept of it
+        b.hs    2f                              // (jn_slots)
+        ldr     x14, [x9, #LN_SL]
+        ldr     x13, [x19, #CTX_N_LAYERS]
+        add     x14, x14, x13, lsl #9
+        add     x13, x6, x13, lsl #9
+        madd    x13, x21, x13, x14
+        str     x13, [sp, #48]
+2:      cmp     x21, #3                         // p - 3 is a row of this pass: from
+        b.lo    3f                              // there (its slot may not be written
+        sub     x13, x20, #3                    // yet)
+        ldr     x9, [x19, #CTX_BUF_BGN]
+        madd    x13, x13, x6, x9
+        str     x13, [sp, #64]
+3:      mov     x11, #PLE_RING
+        udiv    x16, x10, x11
+        msub    x13, x16, x11, x10
+        madd    x21, x13, x6, x15               // p's
+        ldp     x0, x1, [sp, #48]
+        ldr     x2, [sp, #64]
+        mul     x10, x20, x6
+        ldr     x3, [x19, #CTX_BUF_BGN]
+        add     x3, x3, x10
+        ADR_L   x9, q4pp
+        ldr     x4, [x9, #PP_D7]
+        ldr     x4, [x4, #D7_PTAPS]
+        ldr     x11, [x19, #CTX_MMAP_BASE]
+        add     x4, x4, x11
+        ldr     x5, [x19, #CTX_BUF_BGV]
+        add     x5, x5, x10
+        ldr     x6, [x9, #PP_HROW]
+        add     x6, x6, x10
+        lsl     x7, x7, #2
+        bl      q4_conv
+        ldr     x9, [x19, #CTX_DIM]
+        lsl     x9, x9, #4
+        ldr     x0, [x19, #CTX_BUF_BGN]
+        madd    x0, x20, x9, x0
+2:      ldp     q0, q1, [x0], #32
+        stp     q0, q1, [x21], #32
+        subs    x9, x9, #32
+        b.ne    2b
+        ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #80
+        ret
+        .if     LN_P != LN_TOKS + 8
+        .error  "q4_pej_item: the token's text and position"
+        .endif
+
+        .if     PLE_RING != 10 || JN_DMAX != 3
+        .error  "q4_pcj_item: whose slot a tap's is"
+        .endif
+
 // void q4_ple_ctx(const uint32 *toks x0, uint64 n x1): PLE's context as
 // after tokens 0 .. n - 1 (n >= 1): E1 the last token, E2 the one before
 // unless the sequence is cut at the PLE's eos (also --mtp-spec's passes that

@@ -48,7 +48,7 @@
         .global tk_cost, tk_rows_back, tk_snap_back, tk_place, tk_sync, tk_state, tk_mh
         .global tk_rows
         .global srv_slot, srv_toks, srv_live_n, srv_all_n, srv_mfrom, srv_part
-        .global srv_later, tk_gone
+        .global srv_later, tk_gone, tk_cur, tk_qkb
 
         .equ TK_FEW,    1024                    // a question that is being typed stays
                                                 // in its talk when its change loses
@@ -171,6 +171,12 @@ talk_find:
 5:      mov     x0, x1
         ret
 
+        .macro  TK_TOKENS to, rec, t            // a talk's tokens: those that it has,
+        ldr     \to, [\rec, #TK_ALL]           // or may get while it is answered
+        ldr     \t, [\rec, #TK_BUSY]           // (joint.s)
+        cmp     \to, \t
+        csel    \to, \to, \t, hi
+        .endm
         .macro  TK_HELD to, rec, t              // the snapshots that a talk has
         mov     \to, #0
         .irp    slot, SLOT_LAST, SLOT_PREV, SLOT_SYS
@@ -285,6 +291,8 @@ talk_pick:
         str     x0, [x9, #TK_COMMON]
 11:     ldr     x9, [sp, #64]
         tbnz    x9, #14, 3f
+        ldr     x9, [x26, #TK_BUSY]             // (its answer is under way: not in
+        cbnz    x9, 2f                          // its place)
         ldr     x9, [x26, #TK_ALL]
         ldr     x10, [x26, #TK_ASKED]
         cmp     x10, x9                         // (as far as it was read)
@@ -354,8 +362,10 @@ talk_pick:
         mov     x1, x19
         bl      tk_fit
         cbnz    x0, 51f
-        cmp     x19, #0                         // no room beside the one that has
-        csel    x26, x19, x26, ne               // the state: in its place
+        cbz     x19, 51f                        // no room beside the one that has
+        ldr     x9, [x19, #TK_BUSY]             // the state: in its place
+        cmp     x9, #0
+        csel    x26, x19, x26, eq
 51:     ADR_L   x9, tk_last                     // its number: 1 .. 2^24 - 1
         ldr     x27, [x9]
         add     x27, x27, #1
@@ -373,6 +383,7 @@ talk_pick:
         cbz     x9, 53f
         mov     x0, x26
         bl      tk_give_up
+        bl      tk_slots_back                   // (the new one may need fewer states)
 53:     str     x27, [x26, #TK_NO]
         ADR_L   x9, tf_use
         ldr     x9, [x9]
@@ -507,6 +518,8 @@ tk_least:
         cmp     x5, x0
         ccmp    x5, x1, #4, ne
         b.eq    3f
+        ldr     x7, [x5, #TK_BUSY]
+        cbnz    x7, 3f
         ldr     x7, [x5, #TK_NO]
         cbz     x7, 4f
         cmp     x2, #2
@@ -528,6 +541,35 @@ tk_least:
         b.ne    3b
         mov     x3, x5
 5:      mov     x0, x3
+        ret
+
+// uint64 tk_room(uint64 need x0, uint64 states x1) -> x0: 1: beside the talks that
+// are being answered (TK_BUSY) there is room for a prompt that takes, with its
+// answer, `need` tokens, and as many states; 0: there is none, whatever else is
+// given up. x25 as in main. Leaf, x9-x15.
+        .global tk_room
+tk_room:
+        ldr     x9, [x25, #CTX_MAX_SEQ]
+        cmp     x0, x9
+        csel    x0, x0, x9, lo
+        ADR_L   x10, tk_n
+        ldr     x10, [x10]
+        ADR_L   x11, tk_cost
+        ldr     x11, [x11, #8]
+        madd    x15, x10, x11, x9
+        madd    x0, x1, x11, x0
+        ADR_L   x9, tk_rec
+1:      ldr     x13, [x9, #TK_BUSY]
+        cbz     x13, 2f
+        TK_HELD x12, x9, x13
+        TK_TOKENS x13, x9, x14
+        madd    x13, x12, x11, x13
+        add     x0, x0, x13
+2:      add     x9, x9, #TK_SZ
+        subs    x10, x10, #1
+        b.ne    1b
+        cmp     x0, x15
+        cset    x0, ls
         ret
 
 // uint64 tk_fit(const talk *a x0, const talk *b x1) -> x0: whether there is room
@@ -558,6 +600,8 @@ tk_fit:
         TK_HELD x12, x9, x13
         cmp     x9, x20
         b.eq    7f
+        ldr     x13, [x9, #TK_BUSY]             // (one that is being answered stays)
+        cbnz    x13, 7f
         TK_ORDER x5, x9, x6, x7
         cmp     x5, x4
         b.lo    8f                              // (it goes before b)
@@ -567,7 +611,7 @@ tk_fit:
         ccmp    x14, #0, #4, ne
         cset    x13, ne
         sub     x12, x12, x13
-7:      ldr     x13, [x9, #TK_ALL]
+7:      TK_TOKENS x13, x9, x14
         madd    x13, x12, x11, x13
         add     x0, x0, x13
 8:      add     x9, x9, #TK_SZ
@@ -585,7 +629,7 @@ tk_fit:
 2:      cmp     x9, x19
         b.eq    3f
         TK_HELD x12, x9, x13
-        ldr     x13, [x9, #TK_ALL]
+        TK_TOKENS x13, x9, x14
         madd    x13, x12, x11, x13
         add     x0, x0, x13
 3:      add     x9, x9, #TK_SZ

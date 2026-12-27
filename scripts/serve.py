@@ -78,7 +78,9 @@ some 20 seconds (256 to 2,048 tokens), and before each of them, and before every
 answer, the server waits until the hottest of the system's thermal zones has at most
 C degrees Celsius (four minutes at most). A document that is being read leaves that
 time to the chats. While the board is hotter, a question that is being typed is not
-read ("busy").
+read ("busy"). With --together the answers of others keep it warm: a new one would
+wait until they are over. With --cool-beside C2 (at least C) it waits for C2 degrees
+while others go on, and is read in parts of 256 tokens.
 SIGTERM and Ctrl-C end the server when the engine has done the token that it is at, or
 the part of a text (up to 3,072 tokens): a service needs time for its end (systemd:
 TimeoutStopSec=300). The engine itself does not hear them, and ends after that.
@@ -97,6 +99,7 @@ import ipaddress
 import json
 import math
 import os
+import queue
 import re
 import select
 import signal
@@ -110,8 +113,11 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MAGIC_READY, MAGIC_END, MAGIC_ERROR = 0xFFFFFFFC, 0xFFFFFFFF, 0xFFFFFFFE
+MAGIC_BEGINS, MAGIC_OF = 0xFFFFFFFA, 0xFFFFFFFB         # of answers beside others: one begins; whose the next frame is
 REQ = b"REQ1"
 STOP_BYTE = b"S"
+STOP_ONE = b"X"                 # with a u32, a talk's number: that answer, one of several
+JOIN_BYTE = b"J"                # the answer in progress goes on beside others
 LEFT_S = 900                    # an engine that says something and does not stop in this time is lost (before its first
                                 # token it may be reading a long prompt that it cannot leave: that takes what it takes)
 DRIVERS = re.compile(r"mali|kbase|rknpu|iommu", re.I)   # the lines of the NPU's and the GPU's drivers in the kernel's log
@@ -129,7 +135,8 @@ TALK = 1 << 19                  # request flag, with KEEP: of the talk whose num
 FILE = 1 << 20                  # request flag: the text begins with the name of a file that has the state after a text
 SAVE = 1 << 21                  # request flag, with FILE: that is written now, and nothing is run
 ONE_PART = 1 << 22              # request flag: the text begins with a u32 n: of a long prompt n tokens, then the end with CUT
-FLAG_BITS = 23                  # the flags' bits that the engine has to know, from bit 0 on
+JOIN = 1 << 23                  # request flag: its answer goes on beside others
+FLAG_BITS = 24                  # the flags' bits that the engine has to know, from bit 0 on
 PART = 200                      # characters of one that are read at a time: a request that comes meanwhile waits for them
 TALK_S = 120                    # so long another client's chat keeps its place in the engine
 # What a text has to go on with after a place in an earlier one, for its tokens up to there to be the same (Talk.marks):
@@ -141,6 +148,7 @@ STOPS = {0: "stop", 1: "length", 2: "length", 3: "stop", 4: "stop"}
 STOPPED, CUT = 3, 4             # of them: by the server (stop), and that while a long prompt was read, which ended there
 SAVED = 5                       # after a request with SAVE
 NOT_THERE, NOT_WRITTEN, TOO_BIG = 4, 6, 7       # of the errors, those that such a request can have
+NO_ROOM = 8                     # and one beside answers under way
 FIT, UNFIT = (1, 2), 3          # what became of the file of a request, "file" of the end: the prompt began with it, or memory
                                 # had as much; it was not fit to be used
 LOCAL = re.compile(r"(?i)(localhost|127(\.\d{1,3}){3}|\[::1\])(:\d+)?")     # how a program on this machine names it (a page that
@@ -153,7 +161,8 @@ ERRORS = {1: "the prompt has no tokens",
           4: "there is nothing to go on from",
           5: "the engine does not know this kind of request: it is not of serve.py's version",
           6: "the file cannot be written",
-          7: "there is no room for the file"}
+          7: "there is no room for the file",
+          8: "there is no room for it beside the other answers"}
 THINK_IDS = {151936: (151667, 151668), 248320: (248068, 248069)}    # <think>, </think> by vocabulary
 EFFORTS = ("xhigh", "high", "low", "off")
 EFFORT_OF = {"none": "off", "minimal": "low", "medium": "high", "max": "xhigh"}         # the other names of OpenAI's API
@@ -231,6 +240,8 @@ def named(path, data):
 
 THERMAL = "/sys/class/thermal"  # where the system says how hot it is
 COOL_S = 240                    # --cool: no longer than that before a part, which is as long as the engine reads
+BESIDE_PART, BESIDE_SHARE = 256, 0.5    # --together: tokens of a new text read at once while answers go on, and what of
+                                        # that time those then have before the next ones
 READ_S = 22                     # in so many seconds, in passes of 256 tokens, eight of them at most
 
 
@@ -257,8 +268,42 @@ class Talk:
         self.tokens = 0         # that the engine has of it
 
 
+class Going:
+    """A request that the engine has."""
+
+    def __init__(self, talk=None):
+        self.talk = talk or Talk()      # what is known of its text's
+        self.heard = queue.SimpleQueue()        # what the engine says to it, as run() yields it
+        self.asked = self.begun = self.ended = False    # to stop; its first, its last frame is here
+        self.part = False       # a question that is still being typed
+        self.may = False        # its answer may go on beside others
+        self.no = 0             # it does, by its talk's number
+        self.lost = None        # stop()'s timer
+
+
+class Turn:
+    """A request's time with the engine to itself (Engine.lock): to its answer's end, or until that goes on beside others."""
+
+    def __init__(self, engine):
+        self.lock, self.has, self.go = engine.lock, False, Going()
+
+    def __enter__(self):
+        self.lock.acquire()
+        self.has = True
+        return self
+
+    def over(self):
+        if self.has:
+            self.has = False
+            self.lock.release()
+
+    def __exit__(self, *_):
+        self.over()
+
+
 class Engine:
-    """One `asm-llm --serve` process; requests take turns (self.lock)."""
+    """One `asm-llm --serve` process. Requests take turns (self.lock); with --together an answer gives up its turn when
+    another request comes, and goes on beside that one's. A thread (reads) hears what the engine says to each."""
 
     def __init__(self, argv, cpus=None, stderr=None):
         def pre():
@@ -267,8 +312,6 @@ class Engine:
             signal.signal(signal.SIGPIPE, signal.SIG_IGN)               # (the server is gone: the engine ends in order)
             if cpus:
                 os.sched_setaffinity(0, cpus)
-        self.heard, self.wake = b"", os.pipe()                          # (read())
-        self.began = time.monotonic()
         self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, preexec_fn=pre)
         old = "the engine is older than this serve.py: build it from the same sources"
         if struct.unpack("<I", self.read(4))[0] != MAGIC_READY:
@@ -286,135 +329,189 @@ class Engine:
         self.lock = threading.Lock()
         self.leaving = False            # leave() has been called
         self.stuck = False              # the engine does not stop, and may not be killed: lose()
-        self.gone = None                # (and why)
+        self.began = time.monotonic()
         self.drivers = bool(self.npu) or any(a.startswith("--gpu") for a in argv)
-        self.count = threading.Lock()   # of waiting
-        self.lost = None        # stop()'s timer
-        self.losing = threading.Lock()  # of it: stop() comes from other threads too
-        self.asked = self.begun = self.ended = False    # the request in progress: to stop; its first, its last frame is here
+        self.gone = None                # why the engine says nothing any more
+        self.count = threading.Condition()      # of what follows; an answer beside others ends
+        self.pen = threading.Lock()     # of the engine's input
+        self.now = None                 # the request in progress that has the engine to itself
+        self.beside = {}                # the answers that go on beside others, by their talks' numbers
+        self.together = 1               # --together: so many at once
         self.waiting = 0
         self.served = 0         # answers
-        self.part = False       # the request in progress: a question that is still being typed
-        self.yields = False     # and it is stopped, to go on later, when another one comes (guarded by self.count)
+        self.yields = None      # a request that is stopped, to go on later, when another one comes
         self.documents = None   # --docs
-        self.cool_to = 0        # --cool
+        self.cool_to = self.cool_beside = 0     # --cool, --cool-beside
         self.speed = 60         # tokens a second of the last long text
         self.known = {}         # the engine's talks by their numbers: Talk, the one used last at the end (some that the
                                 # engine has given up are still among them)
-        self.now = Talk()       # that of the request in progress
+        threading.Thread(target=self.reads, daemon=True).start()
 
     def read(self, n):
-        """The next n bytes that the engine says. EngineGone: it says no more, or lose()."""
-        while len(self.heard) < n:
-            if self.wake[0] in select.select([self.p.stdout, self.wake[0]], [], [])[0]:
-                raise EngineGone(self.gone)
-            b = os.read(self.p.stdout.fileno(), 1 << 16)
-            if not b:
-                raise EngineGone("the engine closed its output")
-            self.heard += b
-        b, self.heard = self.heard[:n], self.heard[n:]
+        b = self.p.stdout.read(n)
+        if len(b) != n:
+            raise EngineGone("the engine closed its output")
         return b
 
-    def run(self, text, max_tokens, flags=0, draw=b"", client=None, talk=None, path=None, yields=False, most=0):
+    def run(self, text, max_tokens, flags=0, draw=b"", client=None, go=None, path=None, yields=False, most=0):
         """Yields ("token", id, bytes) and then ("end", stats) or
-        ("error", code, prompt_tokens). The caller holds self.lock. text:
+        ("error", code, prompt_tokens); before that maybe ("beside",): from
+        there on the answer goes on beside others, and the next request may
+        run. The caller holds self.lock until then. text:
         a str, or bytes as they go (with flags bit 16, u32 token IDs);
         flags as the engine's request frame (aarch64/main.s, "--serve");
         draw: drawing()'s settings; b"": those of the engine's own options;
         client: the socket of who asks: stop() when it closes during the prompt;
-        talk: what is known of the text's (marks: the places that it goes on
-        from); path: a file that it may begin with; yields: any request that
-        waits its turn stops this one; most: of a long prompt so many tokens are
-        run, then it ends with CUT (0: all of it). Closed before its end, it
-        stops the engine and reads the rest of the answer: what stays in the
-        pipe would be the next request's."""
+        go: the request, with what is known of the text's talk (marks: the places
+        that it goes on from); path: a file that it may begin with; yields: any
+        request that waits its turn stops this one; most: of a long prompt so many
+        tokens are run, then it ends with CUT (0: all of it). Closed before its
+        end, it stops the engine and hears the rest of the answer."""
+        go = go or Going()
         data = text if isinstance(text, bytes) else utf8(text)
         if most:
             data, flags = struct.pack("<I", most) + data, flags | ONE_PART
         if path:
             data, flags = named(path, data), flags | FILE
-        self.now = talk or Talk()
-        self.part = bool(flags & TYPING)
-        self.asked = self.begun = self.ended = False
-        if self.leaving or self.stuck:
-            raise EngineGone(self.gone or "the server ends")
+        go.may = self.together > 1 and not flags & (TYPING | SAVE)
+        go.part = bool(flags & TYPING)
+        if self.leaving:
+            raise EngineGone("the server ends")
+        with self.pen:                          # (who comes later finds it here: comes)
+            with self.count:
+                if self.gone:
+                    raise EngineGone(self.gone)
+                self.now = go
+                self.yields = go if yields else None
+                beside = go.may and (self.beside or self.waiting)
+            self.write(REQ + struct.pack("<III", len(data), max_tokens, flags | (DRAW if draw else 0) |
+                                         (JOIN if beside and not most else 0)) + draw + data + (JOIN_BYTE if beside and most else b""))
+        if yields and self.waiting:
+            self.stop(go)
+        left = False
         try:
-            self.p.stdin.write(REQ + struct.pack("<III", len(data), max_tokens, flags | (DRAW if draw else 0)) + draw + data)
-            self.p.stdin.flush()
-        except (BrokenPipeError, OSError) as e:
-            raise EngineGone(str(e))
-        try:
-            if yields:
-                with self.count:
-                    self.yields = True
-                    if self.waiting:
-                        self.stop()
-            if client and self.leaves(client):
-                self.stop()
-            while not self.ended:
-                yield self.event()
-        except EngineGone:
-            self.ended = True
-            raise
+            while not go.ended:
+                try:
+                    ev = go.heard.get(timeout=0.25 if client and not go.begun and not left else None)
+                except queue.Empty:
+                    left = has_left(client)
+                    if left:
+                        self.stop(go)
+                    continue
+                if isinstance(ev, EngineGone):
+                    go.ended = True
+                    raise ev
+                go.ended = ev[0] in ("end", "error")
+                yield ev
         finally:
-            if yields:
-                with self.count:                # (nobody stops it from now on)
-                    self.yields = False
-            if not self.ended:
-                self.stop()
-                while not self.ended:
-                    self.event()
-            if self.lost:
-                self.lost.cancel()
-                self.lost = None
+            with self.count:                    # (nobody stops it from now on)
+                self.yields = None if self.yields is go else self.yields
+            if not go.ended:
+                self.stop(go)
+                while not isinstance(ev := go.heard.get(), EngineGone) and ev[0] not in ("end", "error"):
+                    pass
+                go.ended = True
+            with self.count:
+                if go.lost:
+                    go.lost.cancel()
+                    go.lost = None
+
+    def write(self, b):
+        """To the engine (self.pen held)."""
+        try:
+            self.p.stdin.write(b)
+            self.p.stdin.flush()
+        except OSError as e:
+            raise EngineGone(str(e))
+
+    def comes(self):
+        """A request comes, and waits for its turn: the answer in progress makes way for it."""
+        with self.count:
+            self.waiting += 1
+            yields = self.yields
+        if yields:
+            self.stop(yields)
+        elif self.together > 1:
+            with self.pen, contextlib.suppress(EngineGone):
+                with self.count:
+                    now = self.now
+                if now and now.may and not now.asked:
+                    self.write(JOIN_BYTE)
+
+    def reads(self):
+        """The thread that reads what the engine says, and tells it to whom it is for."""
+        try:
+            while True:
+                a, b = struct.unpack("<II", self.read(8))
+                go = self.now
+                if a == MAGIC_BEGINS:
+                    self.read(8)
+                    with self.count:
+                        self.beside[b], self.now, go.no = go, None, b
+                        asked = go.asked
+                    if asked:                   # (that byte was for an answer that has its turn)
+                        self.stop(go)
+                    go.heard.put(("beside",))
+                    continue
+                if a == MAGIC_OF:
+                    go = self.beside[b]
+                    a, b = struct.unpack("<II", self.read(8))
+                ev = self.event(go, a, b)
+                with self.count:
+                    go.begun = True
+                    if ev[0] != "token":
+                        if go.no:
+                            del self.beside[go.no]
+                        else:
+                            self.now = None
+                        self.count.notify_all()
+                    self.hurry(go)
+                go.heard.put(ev)
+        except (EngineGone, OSError, struct.error, KeyError, AttributeError) as e:
+            with self.count:                    # (the last three: out of step, which is as bad)
+                self.gone = str(e) or type(e).__name__
+                all_of = list(self.beside.values()) + ([self.now] if self.now else [])
+                self.count.notify_all()
+            for go in all_of:
+                go.heard.put(EngineGone(self.gone))
 
     def hot(self):
-        """Whether the board has to cool down before it reads on (--cool)."""
-        return self.cool_to and hottest() > self.cool_to
+        """Whether the board has to cool down before it reads on (--cool; --cool-beside: while other answers go on)."""
+        return self.cool_to and hottest() > (self.cool_beside if self.beside and self.cool_beside else self.cool_to)
 
     def a_part(self):
-        """With --cool: the tokens that are read between two such breaks; 0 without it."""
+        """How many tokens of a long text are read at once: with --cool those between two such breaks, while other answers
+        go on those between two turns of theirs; 0: all."""
+        if self.beside:
+            return BESIDE_PART
         return min(max(int(self.speed * READ_S / 256), 1), 8) * 256 if self.cool_to else 0
 
-    def leaves(self, client):
-        """Waits for the engine's first frame. -> whether the client closed its end before that."""
-        if self.p.stdout in select.select([self.p.stdout, client], [], [])[0]:
-            return False
-        try:
-            return not client.recv(1, socket.MSG_PEEK)  # (it asks for something more: no telling from now on)
-        except OSError:
-            return True
-
-    def event(self):
-        """The engine's next frame, as run() yields it."""
-        a, b = struct.unpack("<II", self.read(8))
-        self.begun = True
-        self.hurry()
+    def event(self, go, a, b):
+        """The engine's next frame, as run() yields it: a, b: its first two words, go: whose it is."""
         if a == MAGIC_END:
             b, rested = b & 255, b >> 8             # (why it ended, and the ms of its rests)
             n_prompt, n_gen, t_prompt, t_gen, npu, cached, talks, tokens, states, gone = struct.unpack("<IIQQ6I", self.read(48))
-            self.ended = True
             no, npu, file = npu >> 8, npu & 1, npu >> 1 & 3
             if b != SAVED:                          # (that is of no talk's tokens)
-                self.held = {"talks": talks, "tokens": tokens,
-                             "mib": (tokens * self.row_bytes + states * self.state_bytes) >> 20}
-                self.used, self.now.tokens = tokens + states * self.state, n_prompt + n_gen
-                self.now.when = time.monotonic()
-                if b == CUT:                        # (what comes after that is not in the engine)
-                    self.now.marks = [m for m in self.now.marks if m[1] <= n_prompt]
-                self.known.pop(no, None)
-                self.known[no] = self.now
-                while len(self.known) > 4 * max(self.talks, 1):
-                    del self.known[next(iter(self.known))]
-                self.served += not self.part and b != CUT       # (a part of a question is no answer)
-                if n_prompt - cached >= 256:
-                    self.speed = (n_prompt - cached) / max(t_prompt / 1e9, 0.001)
+                with self.count:
+                    self.held = {"talks": talks, "tokens": tokens,
+                                 "mib": (tokens * self.row_bytes + states * self.state_bytes) >> 20}
+                    self.used, go.talk.tokens = tokens + states * self.state, n_prompt + n_gen
+                    go.talk.when = time.monotonic()
+                    if b == CUT:                    # (what comes after that is not in the engine)
+                        go.talk.marks = [m for m in go.talk.marks if m[1] <= n_prompt]
+                    self.known.pop(no, None)
+                    self.known[no] = go.talk
+                    while len(self.known) > 4 * max(self.talks, 1):
+                        del self.known[next(iter(self.known))]
+                    self.served += not go.part and b != CUT     # (a part of a question is no answer)
+                    if n_prompt - cached >= 256:
+                        self.speed = (n_prompt - cached) / max(t_prompt / 1e9, 0.001)
             return ("end", {"stop": b, "prompt_tokens": n_prompt, "completion_tokens": n_gen,
                             "prompt_s": t_prompt / 1e9, "decode_s": t_gen / 1e9, "npu": npu,
                             "cached_tokens": cached, "given_up": gone, "file": file, "talk": no, "rested_ms": rested})
         if a == MAGIC_ERROR:
             n_prompt, _ = struct.unpack("<II", self.read(8))
-            self.ended = True
             return ("error", b, n_prompt)
         return ("token", a, self.read(b))
 
@@ -422,24 +519,39 @@ class Engine:
         """-> the number of the talk that text goes on, and the marks that it
         goes on from: of all of them the talk with the last such place"""
         best = 0, []
-        for no, t in self.known.items():
+        with self.count:
+            known = list(self.known.items())
+        for no, t in known:
             marks = [m for m in t.marks if len(text) > m[0] and m[2].match(text, m[0]) and text.startswith(t.said[:m[0]])]
             if marks and (not best[1] or marks[-1][0] >= best[1][-1][0]):
                 best = no, marks
         return best
 
-    def answer(self, text, max_tokens, flags=0, draw=b"", client=None, who=None, chat=True):
+    def answer(self, text, max_tokens, flags=0, draw=b"", client=None, who=None, chat=True, turn=None):
         """run() of a request's text, as often as it takes (self.lock held). Of a chat's that goes on from a place that the
         engine has of it (marks) only what follows is sent, after the engine's own tokens. When it begins with a document's
         (--docs), its file is named: the engine uses that when it has less of the text itself. With --cool the board cools
         down first, and again after each part of a long text. ClientLeft: meanwhile. For a part of a question (flags TYPING)
-        nothing is waited for, and nothing is run twice."""
+        nothing is waited for, and nothing is run twice. turn: its Turn, which is over with ("beside",)."""
+        turn = turn or Turn(self)
         doc = self.documents.find(text) if chat and self.documents else None
         typed = flags & TYPING
         waited, rested, read_s, cached, from_file, unfit = 0, 0, 0, None, False, False
-        reached, further = 0, True
+        reached, further, full, theirs = 0, True, False, 0
         while True:
+            until = time.monotonic() + theirs   # (after a part of a long text: the others' answers go on)
+            with self.count:
+                while self.beside and not self.leaving and (left := until - time.monotonic()) > 0:
+                    self.count.wait(min(left, 0.5))
+                    if client and has_left(client):
+                        raise ClientLeft()
             t0 = time.monotonic()
+            with self.count:                    # (a place beside the others)
+                while not typed and self.beside and (full or len(self.beside) >= self.together) and not self.leaving:
+                    self.count.wait(0.5)
+                    full = full and len(self.beside) >= full
+                    if client and has_left(client):
+                        raise ClientLeft()
             while self.cool_to and not typed:
                 if client and has_left(client):
                     raise ClientLeft()
@@ -450,14 +562,24 @@ class Engine:
             no, marks = self.goes_on(text) if chat else (0, [])
             chars, tokens, _ = marks[-1] if marks else (0, 0, None)
             data = (struct.pack("<II", tokens, no) if marks else b"") + utf8(text[chars:])
+            turn.go = go = Going(Talk(text if chat else "", marks, who))
             with contextlib.closing(self.run(data, max_tokens, flags | (KEEP | TALK if marks else 0), draw, client,
-                                             Talk(text if chat else "", marks, who), self.documents.path(doc["id"]) if doc else None,
+                                             go, self.documents.path(doc["id"]) if doc else None,
                                              yields=bool(typed), most=self.a_part() if further else 0)) as events:
                 for ev in events:
                     if ev[:2] == ("error", 4) and marks:                # (the engine has that chat no more)
-                        self.known.pop(no, None)
+                        with self.count:
+                            self.known.pop(no, None)
                         if not typed:
                             break
+                    if ev[:2] == ("error", NO_ROOM) and not typed:      # (once one of the others has ended)
+                        with self.count:
+                            full = len(self.beside)
+                        if full:
+                            break
+                    if ev[0] == "beside":
+                        turn.over()
+                        continue
                     if ev[0] == "end":
                         end = ev[1]
                         from_file = from_file or end["file"] == FIT[0]
@@ -465,7 +587,8 @@ class Engine:
                             doc, unfit = None, True
                         rested += end["rested_ms"]
                         read_s, cached = read_s + end["prompt_s"], end["cached_tokens"] if cached is None else cached
-                        if end["stop"] == CUT and not self.asked and not typed:         # (nobody stopped it: there is more to read,
+                        if end["stop"] == CUT and not go.asked and not typed:         # (nobody stopped it: there is more to read,
+                            theirs = end["prompt_s"] * BESIDE_SHARE
                             reached, further = end["prompt_tokens"], end["prompt_tokens"] > reached     # all at once if a part
                             break                                                       # came no further than the one before it)
                         end.update(prompt_s=read_s, cached_tokens=cached, cooled_s=waited if self.cool_to else None, from_file=from_file, rested_ms=rested)
@@ -487,10 +610,10 @@ class Engine:
         chat's up to what is typed now, which begins at start. It ends before
         a space that follows a word: up to there the tokens are the same
         whatever comes next. -> the answer to the client."""
-        if self.waiting or self.hot() or not self.lock.acquire(blocking=False):
+        if self.waiting or self.beside or self.hot() or not self.lock.acquire(blocking=False):
             return {"read": 0, "busy": True}
         try:
-            others = [t.who not in (None, who) and time.monotonic() - t.when < TALK_S for t in self.known.values()]
+            others = [t.who not in (None, who) and time.monotonic() - t.when < TALK_S for t in list(self.known.values())]
             if sum(others[-max(self.talks, 1):]) >= max(self.talks, 1):
                 return {"read": 0, "busy": True}        # (every chat begins alike: a mark there is no sign of theirs)
             no, marks = self.goes_on(text)
@@ -509,40 +632,46 @@ class Engine:
                 more = sum(1 if c < "\u0800" else 4 for c in text[done:end])
                 if self.used - mine + tokens + more + 1 > self.ctx + self.talks * self.state:
                     return {"read": max(done - start, 0), "busy": True}
-            for ev in self.answer(text[:end], 1, TYPING, client=client, who=who):
+            turn = Turn(self)
+            for ev in self.answer(text[:end], 1, TYPING, client=client, who=who, turn=turn):
                 if ev[:2] == ("error", 4):              # (that chat is gone: the next part is looked at as one of a new chat)
                     return {"read": 0}
                 if ev[0] == "error":
                     return {"read": max(done - start, 0), "error": ERRORS.get(ev[1], "engine error %d" % ev[1])}
             if ev[1]["stop"] == CUT:                    # (somebody waits, or, with --cool, that was a part of a long text before
                 return {"read": 0, "busy": True}        # the question: the next request goes on from there)
-            self.mark(text[:end], None, ev[1]["prompt_tokens"], 0, NO_SPACE if end == start else WORD_END)
+            self.mark(turn.go.talk, text[:end], None, ev[1]["prompt_tokens"], 0, NO_SPACE if end == start else WORD_END)
             return {"read": end - start, "more": end < ends[-1], "tokens": ev[1]["prompt_tokens"],
                     "ms": round(ev[1]["prompt_s"] * 1e3, 1)}
         finally:
             self.lock.release()
 
-    def mark(self, text, answer, prompt_tokens, completion_tokens, follows=ANYTHING):
+    def mark(self, talk, text, answer, prompt_tokens, completion_tokens, follows=ANYTHING):
         """After answer(): the places at the end of its text and of the answer
         (as the template renders it before the turn's end; None: when that is
         not the text of its tokens). follows: what the text has to go on with
         for its tokens to stay those of the whole."""
-        self.now.said = text + (answer or "")
-        self.now.marks.append((len(text), prompt_tokens, follows))
-        if answer is not None:
-            self.now.marks.append((len(self.now.said), prompt_tokens + completion_tokens, TURN_END))
+        with self.count:
+            talk.said = text + (answer or "")
+            talk.marks.append((len(text), prompt_tokens, follows))
+            if answer is not None:
+                talk.marks.append((len(talk.said), prompt_tokens + completion_tokens, TURN_END))
 
-    def stop(self):
-        """Stops the request in progress after its current token, or after the
+    def stop(self, go):
+        """Stops a request after its current token, or after the
         part of its prompt that runs. An engine that does not end it in LEFT_S
-        from its first frame on is lost (lose): then event() raises EngineGone,
+        from its first frame on is lost (lose): then run() raises EngineGone,
         and nobody gets what it still had to say."""
-        self.asked = True
-        self.hurry()
+        with self.count:
+            go.asked = True
+            self.hurry(go)
         try:
-            self.p.stdin.write(STOP_BYTE)
-            self.p.stdin.flush()
-        except OSError:
+            with self.pen:
+                with self.count:
+                    no, over = go.no, self.now is not go and self.beside.get(go.no) is not go
+                if not over:
+                    self.write(STOP_ONE + struct.pack("<I", no) if no else STOP_BYTE)
+        except EngineGone:
             self.lose()
 
     def lose(self):
@@ -554,33 +683,40 @@ class Engine:
         if said == []:
             self.p.kill()
             return
-        with self.losing:
-            if self.stuck:
+        with self.count:
+            if self.gone:
                 return
+            self.stuck = True
             self.gone = "the engine does not stop, and is not killed: " + (
                 "the kernel's log has lines of the NPU's or the GPU's driver" if said else "the kernel's log cannot be read")
-            self.stuck = True
+            all_of = list(self.beside.values()) + ([self.now] if self.now else [])
+            self.count.notify_all()
         sys.stderr.write("%s; process %d\n%s" % (self.gone, self.p.pid, "".join("  %s\n" % x for x in (said or [])[-20:])))
-        os.write(self.wake[1], b"!")            # (whoever listens to it hears this instead, from now on)
+        for go in all_of:
+            go.heard.put(EngineGone(self.gone))
 
     def leave(self):
-        """The server ends: the request in progress is stopped, no other is run, and the engine, when its input is closed,
+        """The server ends: the requests in progress are stopped, no other is run, and the engine, when its input is closed,
         ends by itself. A job that it has on the NPU or the GPU is over by then; with a signal it would not be."""
         self.leaving = True
-        while not self.lock.acquire(timeout=0.5):
-            self.stop()                 # (again: one that comes before a request's first byte is none)
-        with contextlib.suppress(OSError):
+        while True:
+            with self.count:
+                all_of = list(self.beside.values()) + ([self.now] if self.now else [])
+                if not all_of or self.gone:
+                    break
+            for go in all_of:
+                self.stop(go)           # (again: one that comes before a request's first byte is none)
+            time.sleep(0.5)
+        with self.lock, contextlib.suppress(OSError):
             self.p.stdin.close()
-        self.lock.release()
         self.p.wait()
 
-    def hurry(self):
-        """LEFT_S begins when the engine is asked to stop and has said something."""
-        with self.losing:
-            if self.asked and self.begun and not self.lost:
-                self.lost = threading.Timer(LEFT_S, self.lose)
-                self.lost.daemon = True
-                self.lost.start()
+    def hurry(self, go):
+        """LEFT_S begins when the engine is asked to stop and has said something (self.count held)."""
+        if go.asked and go.begun and not go.ended and not go.lost:
+            go.lost = threading.Timer(LEFT_S, self.lose)
+            go.lost.daemon = True
+            go.lost.start()
 
 
 class NotKept(Exception):
@@ -703,7 +839,7 @@ class Documents:
                             break
                         self.may_read(doc["id"], *end[1:], ran if read else None)
                     self.others_first(client)       # (the file is for a prompt that goes on after the text)
-                    *_, end = eng.run(text + USER if file else text, 1, TYPING, client=client, talk=Talk(text), path=file,
+                    *_, end = eng.run(text + USER if file else text, 1, TYPING, client=client, go=Going(Talk(text)), path=file,
                                       yields=eng.talks > 1, most=eng.a_part())
                     if end[0] == "error":
                         raise NotKept(400, ERRORS.get(end[1], "engine error %d" % end[1]))
@@ -754,7 +890,7 @@ class Documents:
         while True:
             if client and has_left(client):
                 raise NotKept(499, "the client left")
-            others = eng.talks > 1 and eng.waiting and not eng.leaving
+            others = eng.talks > 1 and (eng.waiting or eng.beside) and not eng.leaving
             if eng.leaving or not others and (waited >= COOL_S or not eng.hot()):
                 return
             if eng.talks > 1:
@@ -1155,7 +1291,8 @@ class Handler(BaseHTTPRequestHandler):
     def ends(self):
         """To whoever has no word of an answer yet when the server ends, or has lost its engine."""
         self.close_connection = True
-        self.error(503, self.server.engine.gone or "the server ends", "server_error")
+        eng = self.server.engine
+        self.error(503, eng.gone if eng.stuck else "the server ends", "server_error")
 
     def error(self, code, message, kind="invalid_request_error", ecode=None):
         self.send_json(code, {"error": {"message": message, "type": kind, "code": ecode}})
@@ -1191,7 +1328,8 @@ class Handler(BaseHTTPRequestHandler):
                                  "model": cfg.name, "ctx": eng.ctx, "npu": bool(eng.npu),
                                  "npu_attention": bool(eng.npu_attention), "threads": eng.threads, "talks": eng.talks,
                                  "kept": eng.held,
-                                 "busy": eng.lock.locked(), "waiting": eng.waiting, "served": eng.served})
+                                 "busy": eng.lock.locked() or bool(eng.beside), "beside": len(eng.beside), "waiting": eng.waiting,
+                                 "served": eng.served})
         elif self.path == "/v1/models":
             if self.authorized():
                 self.send_json(200, {"object": "list", "data": [
@@ -1373,11 +1511,8 @@ class Handler(BaseHTTPRequestHandler):
         out = Output(stops, THINK_IDS.get(eng.vocab, (-1, -1)), inside)
         said = []                       # the answer's text without its calls
         t0 = time.time()
-        with eng.count:
-            eng.waiting += 1
-            if eng.yields:
-                eng.stop()
-        with eng.lock:
+        eng.comes()
+        with Turn(eng) as turn:
             with eng.count:
                 eng.waiting -= 1
             if eng.leaving:
@@ -1389,7 +1524,7 @@ class Handler(BaseHTTPRequestHandler):
             t_start = time.time()
             first, end, client = None, None, True
             try:
-                with contextlib.closing(eng.answer(text, max_tokens, 0, draw[0], self.connection, self.who, chat)) as events:
+                with contextlib.closing(eng.answer(text, max_tokens, 0, draw[0], self.connection, self.who, chat, turn)) as events:
                     for ev in events:
                         if ev[0] == "error":
                             msg = ERRORS.get(ev[1], "engine error %d" % ev[1])
@@ -1401,23 +1536,23 @@ class Handler(BaseHTTPRequestHandler):
                             break
                         if client and self.gone():      # (no stream or a call: nothing is written to it for long)
                             client = False
-                            eng.stop()
+                            eng.stop(turn.go)
                         if first is None:
                             first = time.time()
                             if stream and client:
                                 client = self.start_stream(rid, created, kind, chat)
                                 if not client:
-                                    eng.stop()
+                                    eng.stop(turn.go)
                         hit = out.hit
                         r, c = out.add(ev[1], ev[2])
                         if out.hit and not hit:
-                            eng.stop()
+                            eng.stop(turn.go)
                         c = calls.add(c)
                         said.append(c)
                         if stream and client and (r or c):
                             client = self.delta(rid, created, kind, chat, r, c)
                             if not client:
-                                eng.stop()
+                                eng.stop(turn.go)
             except ClientLeft:
                 self.close_connection = True
                 sys.stderr.write("%s left while the board cooled down\n" % rid)
@@ -1436,7 +1571,7 @@ class Handler(BaseHTTPRequestHandler):
             c += left
             said.append(c)
             if chat and cfg.family == "qwen4" and end["stop"] != CUT:
-                eng.mark(text, out.answer(), end["prompt_tokens"], end["completion_tokens"])
+                eng.mark(turn.go.talk, text, out.answer(), end["prompt_tokens"], end["completion_tokens"])
         finish = "tool_calls" if made else "stop" if out.hit else "length" if cut else STOPS.get(end["stop"], "stop")
         usage = {"prompt_tokens": end["prompt_tokens"], "completion_tokens": end["completion_tokens"],
                  "total_tokens": end["prompt_tokens"] + end["completion_tokens"],
@@ -1568,6 +1703,9 @@ def main():
     ap.add_argument("--ctx", type=int, default=4096, help="KV cache length (default 4096)")
     ap.add_argument("--talks", type=int, default=1, help="how many conversations the engine keeps, so that none is read "
                     "again when they take turns (v6 and v7; asm-llm --talks N, 1 to 16; default 1)")
+    ap.add_argument("--together", type=int, default=1, metavar="N", help="Qwen4: up to N answers at once, 2 to 8: when a request "
+                    "comes, the answer in progress goes on beside it, a token of each in one pass (needs --talks N+1 or more; "
+                    "default 1: they take turns)")
     ap.add_argument("--npu", action="store_true", help="prompts on the RK3588 NPU")
     ap.add_argument("--cpus", default="", help="CPU list of the engine, e.g. 4-7 (the A76 of the RK3588)")
     ap.add_argument("--think", action="store_true", help="thinking on by default (Qwen4: effort high)")
@@ -1599,6 +1737,8 @@ def main():
                     "--temp), whatever settings its request names")
     ap.add_argument("--cool", type=float, default=0, metavar="C", help="a long prompt is read in parts, and before each of them, and "
                     "before every answer, the system's hottest thermal zone cools down to C degrees Celsius (default: no waiting)")
+    ap.add_argument("--cool-beside", type=float, default=0, metavar="C", help="with --cool and --together: to C degrees while other "
+                    "answers go on (default: as --cool)")
     ap.add_argument("--docs", default="", metavar="DIR", help="keep documents that chats begin with in this folder "
                     "(POST /v1/documents)")
     ap.add_argument("--docs-most", type=int, default=8192, metavar="MIB", help="with --docs: no more than that in all (default 8192)")
@@ -1611,8 +1751,12 @@ def main():
     cfg = ap.parse_args()
     if not 0 <= cfg.keep_script < float("inf"):
         ap.error("--keep-script: 0 or a positive number")
+    if not 1 <= cfg.together <= 8 or cfg.together > 1 and cfg.talks <= cfg.together:
+        ap.error("--together: 1 to 8, and --talks more than that")
     if cfg.cool and not 20 <= cfg.cool <= 110:
         ap.error("--cool: 20 to 110 degrees")
+    if cfg.cool_beside and not (cfg.cool and cfg.together > 1 and cfg.cool <= cfg.cool_beside <= 110):
+        ap.error("--cool-beside: with --cool and --together, from --cool's to 110 degrees")
     try:
         drawing({}, cfg)
     except ValueError as e:
@@ -1637,7 +1781,10 @@ def main():
         engine = Engine(argv, cpus)
     except EngineGone as e:
         sys.exit("serve.py: %s" % e)
-    engine.cool_to = cfg.cool
+    engine.cool_to, engine.cool_beside, engine.together = cfg.cool, cfg.cool_beside, cfg.together
+    if cfg.together > 1 and cfg.family != "qwen4":
+        engine.p.stdin.close()
+        sys.exit("serve.py: --together: only with a model file of .asmbin v7")
     if cfg.docs:
         try:
             if not engine.state_bytes:

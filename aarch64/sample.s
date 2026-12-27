@@ -38,7 +38,10 @@
 
         .text
         .global pick_token, pick_list, smp_set, smp_on, smp_whole, smp_span
-        .global smp_cfg, smp_from, smp_more, smp_val
+        .global smp_cfg, smp_from, smp_more, smp_val, smp_text
+        .if     SMP_SZ + 48 != LN_SMPSZ
+        .error  "LN_SMP"
+        .endif
 
 // CONST64 r, v: the 64-bit constant v
         .macro  CONST64 r, v
