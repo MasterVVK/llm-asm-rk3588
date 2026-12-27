@@ -117,7 +117,7 @@ rest_hot:
         ret
 
 // void rest_look(uint64 n): on the pool's main thread, between two layers of n
-// tokens: SPEC_BMAX at most are an answer's
+// tokens: MOE_SMALL at most are answers'
 rest_look:
         ADR_L   x9, rest_max
         ldr     x10, [x9]

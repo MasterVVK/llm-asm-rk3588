@@ -591,7 +591,7 @@ moe_ffn:
 
 // int moe_few(uint64 l x0, const float *router x1, uint64 n x2): layer l's
 // experts for the n <= MOE_SMALL rows of buf_mbxb and buf_mbx of a pass
-// (--mtp-spec's passes of 2 to 5 tokens), each token's as moe_ffn computes
+// (drafts, several answers), each token's as moe_ffn computes
 // them, but an expert chosen by several of the tokens read once for them:
 // the router's logits of each token (mf_rdot_item) and its choices and
 // weights as moe_ffn's; the union of the chosen experts; gate/up as one job

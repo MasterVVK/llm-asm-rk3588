@@ -365,10 +365,12 @@ _start:
         cbnz    x1, 1f
         ldr     x0, [x20, x21, lsl #3]
         bl      parse_u64
-        cmp     x0, #WV_G
+        sub     x1, x0, #2
+        cmp     x1, #(WV_G - 2)
         b.hi    .Lusage
 1:      ADR_L   x1, wv_opt
         str     x0, [x1]
+        mov     x0, #2                  // (the threads help with late jobs alone)
         ADR_L   x1, wv_hopt
         str     x0, [x1]
         mov     x0, #1
