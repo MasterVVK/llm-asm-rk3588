@@ -219,6 +219,7 @@ _start:
         FLAG    flg_gpu, .Lopt_gpu
         FLAG    flg_gpudir, .Lopt_gpudir
         FLAG    flg_gpuahead, .Lopt_gpuahead
+        FLAG    flg_wave, .Lopt_wave
         FLAG    flg_gpushare, .Lopt_gpushare
         FLAG    flg_gpumin, .Lopt_gpumin
         FLAG    flg_gpucpu, .Lopt_gpucpu
@@ -347,6 +348,18 @@ _start:
         b       .Lnext
 .Lopt_gpuahead:                         // gxdirect.s: long prompts' experts on
         mov     x0, #1                  // the GPU while their passes run
+        ADR_L   x1, gd_aopt
+        str     x0, [x1]
+        b       .Lnext
+.Lopt_wave: NEXT_ARG x0                  // wave.s: and while the next layer's do,
+        bl      parse_u64               // in so many parts
+        cmp     x0, #WV_G
+        b.hi    .Lusage
+        ADR_L   x1, wv_opt
+        str     x0, [x1]
+        ADR_L   x1, wv_hopt
+        str     x0, [x1]
+        mov     x0, #1
         ADR_L   x1, gd_aopt
         str     x0, [x1]
         b       .Lnext
@@ -3660,6 +3673,7 @@ flg_side: .asciz "--side"
 flg_gpu: .asciz "--gpu"
 flg_gpudir: .asciz "--gpu-direct"
 flg_gpuahead: .asciz "--gpu-ahead"
+flg_wave: .asciz "--wave"
 flg_gpushare: .asciz "--gpu-share"
 str_auto:   .asciz "auto"
 flg_gpumin: .asciz "--gpu-min"
@@ -3814,6 +3828,9 @@ msg_usage:
         .ascii "  --gpu-ahead          With --gpu-direct and --npu: in prompts of more tokens than a pass on the NPU (256) the\n"
         .ascii "                       GPU gets all the experts it has kernels for, and starts while the passes run: faster,\n"
         .ascii "                       but in int8 where a run without it has the NPU's fp16, so the tokens may be others\n"
+        .ascii "  --wave <parts>       As --gpu-ahead, with a prompt's passes cut into 2 to 4 parts: the GPU has a part's experts\n"
+        .ascii "                       of one layer while the threads and the NPU are at the next one; the tokens are those\n"
+        .ascii "                       of --gpu-ahead (without the GPU's part of the attention)\n"
         .ascii "  --gpu-share <pct>    With --gpu: the GPU's percent of each layer's (token, expert) pairs (default auto: by the\n"
         .ascii "                       last layer's times; none in a Qwen4 prompt on the NPU, which is faster without the GPU,\n"
         .ascii "                       unless --gpu-dnh or --gpu-check is given)\n"

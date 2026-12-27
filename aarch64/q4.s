@@ -2221,7 +2221,8 @@ q4_hn4:
         mul     x10, x0, x19
         add     x20, x20, x10, lsl #4           // t0's streams
         ldr     x21, [x9, #PP_NORM]             // the norm's weights
-        ADR_L   x22, q4_inv
+        ADR_L   x22, q4_invp
+        ldr     x22, [x22]
         add     x22, x22, x0, lsl #4            // 1 / rms [4][HC]
         lsl     x15, x19, #2                    // a stream's bytes
         lsl     x14, x19, #4                    // a token's
@@ -2467,7 +2468,8 @@ q4_meang:
         ldr     x20, [x9, #PP_HROW]
         add     x20, x20, x10, lsl #4           // t0's streams at the block
         ldr     x23, [x9, #PP_NORM]             // the norm's weights at it
-        ADR_L   x9, q4_inv
+        ADR_L   x9, q4_invp
+        ldr     x9, [x9]
         add     x28, x9, x4, lsl #4             // 1 / rms [4 g][HC]
         sub     x10, sp, #(3 * QM_GT)           // the gates [16][QM_B] in fp16,
         and     sp, x10, #~63                   // the sums [16][QM_B]
@@ -2663,9 +2665,13 @@ q4_pf_hy_done:
         ADR_L   x9, q4pp
         str     xzr, [x9, #PP_AX]
         ret
-        .bss
+        .section .data.q4_invp, "aw"
         .balign 8
-        .global q4_hy_pend, q4_pf_hy_done, q4_hn4_g
+        .global q4_invp
+q4_invp: .quad  q4_inv                          // the pass's q4_inv (flow.s: one for each
+        .bss                                    // pass in flight)
+        .balign 8
+        .global q4_hy_pend, q4_pf_hy_done, q4_hn4_g, q4pp
 q4_hy_pend: .skip 8                             // the MLP's outputs wait for the next mixer
         .balign 64
 q4_inv: .skip   (NPU_BATCH * HC * 4)            // 1 / rms of the pass's streams (q4_hn4)
@@ -2916,8 +2922,7 @@ q4_pf_ple:
         mov     x0, #NPU_M_PLE
         mov     x1, x26
         mov     x2, #NPU_L_PLE
-        mov     x3, #0
-        bl      npu_mm_in
+        bl      npu_mm_ins
         ADR_L   x0, q4_pes_item                 // e of each token, into its input
         add     x1, x26, #3
         lsr     x1, x1, #2
@@ -3515,7 +3520,7 @@ q4_sigt_ok:     .skip   8
         .p2align 3
 q4_mvp: .skip   48
 q4_mxp: .skip   24                              // q4_mix's items: the norm's weights, out; q4_add's y
-q4pp:   .skip   184
+q4pp:   .skip   PP_SZ
 q4_bf16: .skip  16 * (Q4BF_MAX + 1)             // pairs of F32 rows, their BF16 copy (PLE's key and
                                                 // value, the indexer's); a zero pair ends them
 q4_r16: .skip   16 * Q4R16_MAX                  // per layer: the router's BF16 rows, b and a's (R16)

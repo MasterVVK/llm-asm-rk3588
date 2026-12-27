@@ -69,6 +69,9 @@
         .ifndef GD_SETS
         .equ GD_SETS,   3               // batches under way at most
         .endif
+        .if     GD_SETS * GD_BLOCKS > WV_BAD
+        .error  "gxdirect.s: WV_BAD (wave.s: a part's list of them)"
+        .endif
         .equ GD_PIECE,  64              // experts of an import
         // The costs, in us. A group on an A76: GD_W0 + GD_W1 a pair. A batch on
         // the GPU: GD_FIX and gd_tb a block of 8 slots, as the last ones took
@@ -144,12 +147,14 @@
         .equ GDS_SZ,    (GDS_PC + 4 * GD_SLOTS)
 
         .equ GDJ_L,     0               // the job: layer, tokens, pairs' list,
-        .equ GDJ_N,     8               // buf_mq8, buf_my, down's type (0 Q4_K,
-        .equ GDJ_LIST,  16              // 1 Q5_K)
-        .equ GDJ_Q8,    24
-        .equ GDJ_MY,    32
-        .equ GDJ_Q5,    40
-        .equ GDJ_SZ,    48
+        .equ GDJ_N,     8               // buf_mq8 (GDJ_Q8: constants.s), buf_my,
+        .equ GDJ_LIST,  16              // down's type (0 Q4_K, 1 Q5_K), 1: a
+        .equ GDJ_MY,    32              // part's of wave.s, with rows of its own
+        .equ GDJ_Q5,    40              // for the outputs
+        .equ GDJ_W,     48
+        .if     GDJ_Q8 != 24 || GDJ_SZ < 56
+        .error  "a job: constants.s"
+        .endif
 
         .equ GDL_GU,    0               // a layer: its rows in the packed copy
         .equ GDL_DN,    8               // (0: not imported), down's type
@@ -181,6 +186,7 @@
         .global gd_close, gd_ends
         .global gd_fresh, gd_up, gd_mq8, gd_src, gd_my0, gd_y
         .global gd_elay, gd_kick, gd_own, gd_layer, gd_hang, gd_sides, gd_aopt, gd_aheadp, gd_few
+        .global gd_wjob, gd_waited, gd_rows, gd_src
         .global gd_stop, gd_idle, gd_meta_num, gx_load_meta, gx_load_code, gx_begin
         .global gx_end, gx_emit, gd_put_ms, gd_tpu
 
@@ -1215,6 +1221,11 @@ gd_thread:
         ADR_L   x9, gd_on               // after a failure gd_finish takes a
         ldr     x9, [x9]                // job back that was there already
         cbz     x9, 1b
+        mov     x0, #2                  // parts of wave.s first
+        bl      gd_run
+        ADR_L   x9, gd_on
+        ldr     x9, [x9]
+        cbz     x9, 1b
         ADR_L   x9, gd_state            // unless it was taken back
         mov     x10, #1
         mov     x11, #2
@@ -1257,6 +1268,9 @@ gd_thread:
 gd_layer:
         ADR_L   x9, gd_aheadp
         ldr     x10, [x9]
+        ADR_L   x9, wv_np               // (wave.s: its parts go on in the next
+        ldr     x9, [x9]                // layer: the experts alone)
+        cbnz    x9, 1f
         ADR_L   x9, ga_can
         ldr     x9, [x9]
         cbz     x9, 1f
@@ -1473,11 +1487,12 @@ gd_import:
         .ltorg
 
 // void gd_run(uint64 early x0): batches as long as there are groups for one,
-// GD_SETS under way: a layer's part of the GPU (gd_claim); early: what it can have
-// of early.s's list (gd_eclaim). After a failure no job from then on; the groups
-// of the batches not done into gd_bad, for the threads; the early ones run here
+// GD_SETS under way: a layer's part of the GPU (gd_claim); early: 1: what it can
+// have of early.s's list (gd_eclaim), 2: the parts of wave.s (gd_wclaim). After a
+// failure no job from then on; the groups of the batches not done into gd_bad,
+// for the threads, or back to wave.s; the early ones run here
 gd_run:
-        stp     x29, x30, [sp, #-48]!
+        stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         mov     x22, x0
@@ -1500,7 +1515,10 @@ gd_run:
         cbnz    x22, 11f
         bl      gd_claim
         b       12f
-11:     bl      gd_eclaim
+11:     tbnz    x22, #1, 13f
+        bl      gd_eclaim
+        b       12f
+13:     bl      gd_wclaim
 12:     cbz     x0, 2f
         mov     x0, x21
         bl      gd_fill
@@ -1524,12 +1542,20 @@ gd_run:
         mov     x0, x21
         mov     x1, x19
         mov     x2, x20
+        ldr     x9, [x21, #GDS_NG]
+        str     x9, [sp, #48]
         bl      gd_take
         cbz     x22, 1b
+        tbnz    x22, #1, 21f
         bl      me_took
+        b       1b
+21:     ldr     x0, [x21, #GDS_JOB]
+        ldr     x1, [sp, #48]
+        bl      wv_took
         b       1b
 8:      bl      gd_stop
         GD_SAY  gdm_fail
+        tbnz    x22, #1, 88f
         cbnz    x22, 84f
         ADR_L   x9, gd_set              // what is not done, for the threads
         ADR_L   x10, gd_bad
@@ -1570,9 +1596,21 @@ gd_run:
 87:     add     x19, x19, #GDS_SZ
         subs    x20, x20, #1
         b.ne    85b
+        b       9f
+88:     ADR_L   x19, gd_set
+        mov     x20, #GD_SETS
+89:     ldr     x2, [x19, #GDS_NG]
+        cbz     x2, 891f
+        str     xzr, [x19, #GDS_NG]
+        ldr     x0, [x19, #GDS_JOB]
+        add     x1, x19, #GDS_G
+        bl      wv_fail
+891:    add     x19, x19, #GDS_SZ
+        subs    x20, x20, #1
+        b.ne    89b
 9:      ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #48
+        ldp     x29, x30, [sp], #64
         ret
 
 // void gd_stop(void): the GPU takes no more groups, and no other import starts
@@ -1625,6 +1663,55 @@ gd_eclaim:
         mov     x0, x2
 9:      ldr     x19, [sp, #16]
         ldp     x29, x30, [sp], #32
+        ret
+
+// uint64 gd_wclaim(gd_set *s x0) -> the blocks of a batch, 0: none: the next
+// groups of the oldest part of wave.s that has some
+gd_wclaim:
+        stp     x29, x30, [sp, #-32]!
+        str     x19, [sp, #16]
+        mov     x19, x0
+        add     x0, x19, #GDS_G
+        mov     x1, #GD_BLOCKS
+        bl      wv_take
+        cbz     x0, 9f
+        str     x0, [x19, #GDS_NG]
+        stp     x2, x1, [x19, #GDS_BL]
+        str     x3, [x19, #GDS_Y]
+        ldr     x9, [x4, #GDJ_LIST]
+        stp     x4, x9, [x19, #GDS_JOB]
+        mov     x0, x2
+9:      ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// uint64 gd_wjob(void *job x0, uint64 layer x1, uint32 *pairs x2, uint8 *mq8 x3,
+// float *my x4, uint64 n x5, uint64 first x6) -> x0: 1 when the GPU's thread may
+// take groups of a part of the layer (wave.s): its job, token 0 of the pairs at
+// these rows. n: its pairs, first: 1 at the layer's first part (the counts).
+// After mo_open of the layer. Leaf.
+gd_wjob:
+        str     x1, [x0, #GDJ_L]
+        str     x2, [x0, #GDJ_LIST]
+        stp     x3, x4, [x0, #GDJ_Q8]
+        mov     x9, #1
+        str     x9, [x0, #GDJ_W]
+        mov     x13, x0
+        mov     x14, x1
+        mov     x0, #0
+        ADR_L   x9, gd_on
+        ldr     x9, [x9]
+        cbz     x9, 9f
+        GD_HAS  x14, 9f
+        str     x12, [x13, #GDJ_Q5]
+        GD_ADD  GDC_ALL, x5
+        GD_ADD  GDC_L, x6
+        mov     x0, #1
+9:      ret
+
+// void gd_waited(uint64 ticks x0): the main thread's wait for a part. Leaf.
+gd_waited:
+        GD_ADD  GDC_WAIT, x0
         ret
 
 // uint64 gd_room(void) -> the blocks that a batch can have: GD_BLOCKS, or as many
@@ -1831,13 +1918,16 @@ gd_fill:
         str     x11, [x0, #(2 * GDD_FAUN + 48)]
         ldr     x11, [x20, #GDJ_Q8]     // xq8: the rows of the job's tokens
         str     x11, [x0, #(3 * GDD_FAUN)]
-        ADR_L   x9, gd_yn               // down's outputs: the area's next rows
+        ldr     x10, [x19, #GDS_Y]      // down's outputs: the rows that
+        ldr     x11, [x20, #GDJ_W]      // gd_wclaim has for it, or the area's
+        cbnz    x11, 3f                 // next ones
+        ADR_L   x9, gd_yn
         ldr     x10, [x9]
         str     x10, [x19, #GDS_Y]
         ldr     x11, [x19, #GDS_BL]
         add     x11, x10, x11, lsl #3
         str     x11, [x9]
-        ADR_L   x9, g_ctx
+3:      ADR_L   x9, g_ctx
         ldr     x11, [x9, #CTX_DIM]
         mul     x10, x10, x11
         ADR_L   x9, gd_y
@@ -2174,8 +2264,10 @@ gd_take:
         GD_ADD  GDC_P, x11
         ldr     x9, [x19, #GDS_JOB]
         ADR_L   x10, gd_ejob
+        ldr     x12, [x9, #GDJ_W]
         cmp     x9, x10
-        csel    x11, x11, xzr, eq
+        ccmp    x12, #0, #0, ne
+        csel    x11, x11, xzr, ne       // early.s's or wave.s's
         GD_ADD  GDC_E, x11
         ldr     x11, [x19, #GDS_NG]
         GD_ADD  GDC_G, x11

@@ -57,6 +57,7 @@
         .text
         .global q35_validate, dn_step, dn_alloc, q35_gate, q35_rope, q35_shared
         .global g_dn_off, rope_any, q35_prefill, q35_snap, q35_snap_bytes, snp_copy
+        .global qp                              // (flow.s)
         .global g_dn_bytes, dn_delta, snp_nodn, dn_dlt, q35_snap_slots, q35_cut
         .global dn_pend, dn_hsrc, dn_rbuf, q35_dn_flush, dnr_bytes, qp_g1
         .global dnb_head_item, qp_gates, dn_gnorm
@@ -1048,19 +1049,6 @@ dn_slot_bytes:
 // and values on the GPU (gpux_pbegin) it computes them from the prompt's
 // start, in chunks, while it has no other job; PLE's passes take them from
 // there (gpux_pple).
-        .equ QF_TOKS,     96
-        .equ QF_LOGITS,   104
-        .equ QF_SAVE_BX,  112
-        .equ QF_SAVE_BXB, 120
-        .equ QF_SAVE_Q,   128
-        .equ QF_SAVE_ATT, 136
-        .equ QF_PASS,     144             // NPU: tokens per pass; 0: the CPU;
-        .equ QF_CPUP,     152             // the CPU's tokens per pass; then both
-        .equ QF_PASS2,    160             // for the passes from QF_CUT on
-        .equ QF_START,    176             // the first position
-        .equ QF_SAVE_N,   184             // the attention's items (across gpux_amode)
-        .equ QF_CUT,      192             // a snapshot's position (q35_cut), or n
-        .equ QF_SZ,       208
 q35_prefill:
         stp     x29, x30, [sp, #-QF_SZ]!
         stp     x19, x20, [sp, #16]
@@ -1294,6 +1282,14 @@ q35_prefill:
         mov     x2, x20
         bl      gpux_pbegin
 72:
+        ldr     x0, [sp, #QF_START]             // --wave: its parts (wave.s)
+        mov     x1, x20
+        ldr     x2, [sp, #QF_CUT]
+        add     x3, sp, #QF_PASS
+        bl      wv_begin
+        .if     QF_PASS2 != QF_PASS + 16
+        .error  "wv_begin: the passes' sizes"
+        .endif
         mov     x24, #0                         // layer
 .Lqp_layer:
         ldr     x0, [x19, #CTX_N_LAYERS]
@@ -1303,6 +1299,8 @@ q35_prefill:
         ldr     x1, [sp, #QF_START]
         mov     x2, x20
         bl      gd_layer
+        mov     x0, x24                 // and do they wait for its experts?
+        bl      wv_layer
         ldr     x27, [x19, #CTX_LAYERS_PTR]
         add     x27, x27, x24, lsl #7           // descriptor
         ADR_L   x9, g_kv_off
@@ -1337,12 +1335,21 @@ q35_prefill:
         lsl     x1, x1, #2
         str     x1, [x28, #QP_ROW]
         ldr     x25, [sp, #QF_START]            // pos0 of the pass
+        mov     x0, sp                          // several in flight? (flow.s: then
+        ADR_L   x1, .Lqp_pass                   // each begins here, with a stack
+        bl      fl_layer                        // of its own)
 .Lqp_pass:
-        ldr     x0, [sp, #QF_START]             // --rest: when the board is too hot
+        ADR_L   x9, wv_np                       // --rest: when the board is too hot
+        ldr     x9, [x9]                        // (not in a run with parts of
+        cbnz    x9, 83f                         // wave.s)
+        ldr     x0, [sp, #QF_START]
         sub     x0, x20, x0
         bl      rest_look
-        cmp     x25, x20
+83:     cmp     x25, x20
         b.hs    .Lqp_experts
+        mov     x0, x25                         // the experts of the layer before,
+        bl      wv_in                           // of a part's tokens
+        MPROF   6
         ldr     x9, [sp, #QF_CUT]               // at a snapshot's position: what
         cmp     x25, x9                         // the layer carries past it
         b.ne    80f
@@ -1360,6 +1367,7 @@ q35_prefill:
         csel    x9, x9, x10, ne
         cmp     x26, x9
         csel    x26, x26, x9, ls                // B
+        bl      fl_took
         ldr     x0, [x19, #CTX_Q4F]             // v7: on its layer, PLE of the
         tbz     x0, #1, 82f                     // pass's tokens first (Q4F_PLE)
         ldr     w0, [x22, #HDR7_PLE]
@@ -1375,7 +1383,12 @@ q35_prefill:
         ldr     x3, [x3]
         ccmp    x3, #0, #4, hs
         cset    x3, ne
+        ADR_L   x9, fl_hold                     // (its matmul waited for in place)
+        mov     x10, #1
+        str     x10, [x9]
         bl      q4_pf_ple
+        ADR_L   x9, fl_hold
+        str     xzr, [x9]
         cbnz    x0, .Lqp_npu_err
         add     x9, x25, x26                    // after the last pass, the GPU's
         cmp     x9, x20                         // share told (gpux.s)
@@ -1798,9 +1811,24 @@ q35_prefill:
 .Lqp_next:
         MPROF   22
         add     x25, x25, x26
-        b       .Lqp_pass
+        ADR_L   x9, fl_act
+        ldr     x9, [x9]
+        cbz     x9, .Lqp_pass
+        bl      fl_next                         // in flight: the next one that none
+        mov     x25, x0                         // has begun with; after the last,
+        b       .Lqp_pass                       // here only the loop's own stack
 .Lqp_experts:
-        ldr     x9, [sp, #QF_PASS]              // passes on the NPU: some of the
+        ADR_L   x9, wv_cur                      // the GPU is at them, and the next
+        ldr     x9, [x9]                        // layer's passes wait for theirs
+        cbz     x9, 18f                         // (wave.s)
+        ADR_L   x9, mr_npu
+        str     xzr, [x9]
+        ADR_L   x9, q4_hy_pend
+        mov     x10, #1
+        str     x10, [x9]
+        add     x24, x24, #1
+        b       .Lqp_layer
+18:     ldr     x9, [sp, #QF_PASS]              // passes on the NPU: some of the
         ldr     x10, [sp, #QF_PASS2]            // experts there too (npux.s)
         orr     x9, x9, x10
         ADR_L   x10, nx_go
@@ -1920,6 +1948,9 @@ q35_prefill:
         mov     x0, #36                         // QSA's groups: the picks and
         mov     x1, #2                          // copies, the attention
         bl      moe_prof_print
+        mov     x0, #48                         // passes in flight (flow.s): each
+        mov     x1, #11                         // step's last part, the switches,
+        bl      moe_prof_print                  // the waits
         mov     x0, #2                          // v7: the mixers and the adds
         ADR_L   x1, qp_prof7                    // into the streams (slots of
         bl      write_cstr                      // generation, cleared for it)
@@ -1990,8 +2021,7 @@ q35_prefill:
         csel    x0, xzr, x0, eq                 // them); its outputs into the
         mov     x1, x26                         // rows of buf_dnb
         mov     x2, x24
-        mov     x3, #0
-        bl      npu_mm_in
+        bl      npu_mm_ins
         mov     x0, #2
         ADR_L   x9, fb_post
         str     x0, [x9]
@@ -2004,10 +2034,13 @@ q35_prefill:
 .Lqp_npu_proj:                                  // the fused projection; while the
         mov     x0, x24                         // NPU runs it, the threads' steps
         bl      npu_mm_go                       // of the pass on its inputs alone
-        ldr     x0, [x27, #D_KIND]              // (the rows of buf_bxb): DeltaNet's
-        cbnz    x0, 41f                         // b, a and gates, the indexer's
-        QP_DNBA                                 // raw keys (and queries past its
-        b       42f                             // budget: qsa_pf_pre)
+        ADR_L   x9, fl_act                      // (the rows of buf_bxb): DeltaNet's
+        ldr     x9, [x9]                        // b, a and gates, the indexer's
+        cbnz    x9, 42f                         // raw keys (and queries past its
+        ldr     x0, [x27, #D_KIND]              // budget: qsa_pf_pre); with passes
+        cbnz    x0, 41f                         // in flight they have steps of the
+        QP_DNBA                                 // others, and these come after it
+        b       42f                             // (qsa_pf makes its own then)
 41:     ldr     x0, [x19, #CTX_Q4F]
         tbz     x0, #2, 42f
         mov     x0, x24
@@ -2018,14 +2051,17 @@ q35_prefill:
         cbnz    x0, .Lqp_npu_err
         ldr     x0, [x27, #D_KIND]              // a DeltaNet layer by key heads,
         cbnz    x0, 43f                         // from the projection's outputs to
-        bl      dnb_kh_ok                       // the input of O
+        ADR_L   x9, fl_act                      // the input of O
+        ldr     x9, [x9]
+        cbz     x9, 44f
+        QP_DNBA
+44:     bl      dnb_kh_ok
         cbz     x0, 43f
         MPROF   16
         mov     x0, #1
         mov     x1, x26
         mov     x2, x24
-        mov     x3, #0
-        bl      npu_mm_in
+        bl      npu_mm_ins
         ADR_L   x0, dnb_kh_item
         ldr     x1, [x19, #CTX_NKH]
         bl      tp_for
@@ -2048,8 +2084,7 @@ q35_prefill:
         mov     x0, #1                          // the input of O, O
         mov     x1, x26
         mov     x2, x24
-        mov     x3, #0
-        bl      npu_mm_in
+        bl      npu_mm_ins
         ADR_L   x0, dnb_qn_item
         add     x1, x26, #3
         lsr     x1, x1, #2
@@ -2073,8 +2108,7 @@ q35_prefill:
         mov     x0, #2
         mov     x1, x26
         mov     x2, x24
-        mov     x3, #0
-        bl      npu_mm_in
+        bl      npu_mm_ins
         ADR_L   x0, npu_norm_item
         add     x1, x26, #3
         lsr     x1, x1, #2
@@ -2089,8 +2123,7 @@ q35_prefill:
         mov     x0, #3                          // gate onto the residual
         mov     x1, x26
         mov     x2, x24
-        mov     x3, #0
-        bl      npu_mm_in
+        bl      npu_mm_ins
         add     x1, x26, #3
         lsr     x1, x1, #2                      // groups of four tokens
         lsl     x2, x1, #2
@@ -2115,6 +2148,9 @@ q35_prefill:
 21:     ADR_L   x0, q35_shsel_item
         mov     x1, x2
         bl      tp_for
+        ADR_L   x9, wv_cur                      // (none for the NPU: wave.s)
+        ldr     x9, [x9]
+        cbnz    x9, 22f
         add     x9, x25, x26                    // tokens to come, and the
         cmp     x9, x20                         // experts of all so far known:
         b.hs    22f                             // the weights of those with the
@@ -2133,15 +2169,23 @@ q35_prefill:
         ADR_L   x0, q35_shadd_item
         mov     x1, x26
         bl      tp_for
+        ADR_L   x9, wv_cur                      // the GPU has the experts of a part
+        ldp     x9, x10, [x9]                   // when its passes are over (wave.s)
+        cbz     x9, 24f
+        mov     x0, x24
+        add     x1, x25, x26
+        bl      wv_out
+        b       23f
+24:     cbnz    x10, 23f                        // (it has the layer before's)
         add     x9, x25, x26                    // tokens to come: groups of the
         cmp     x9, x20                         // experts of those so far need not
         b.hs    23f                             // wait for them (early.s)
         ldr     x1, [sp, #QF_START]
         sub     x2, x9, x1
-        ADR_L   x9, mr_npu
-        ldr     x9, [x9]
+        ADR_L   x9, mr_npu                      // (or of more: a later pass in
+        ldr     x9, [x9]                        // flight had its gate/up since)
         cmp     x9, x2
-        b.ne    23f
+        b.lo    23f
         and     x2, x2, #~3                     // (moe_rrest_item chooses again
         mov     x0, x24                         // from a multiple of 4 on)
         bl      me_pass
@@ -2526,8 +2570,7 @@ q35_mixn:
         mov     x0, x21                         // m: the normalized streams, a row
         mov     x1, x20                         // of buf_bhn (HC dim values) a
         mov     x2, x22                         // token
-        mov     x3, #0
-        bl      npu_mm_in
+        bl      npu_mm_ins
         ldr     x0, [x19, #CTX_BUF_BHN]
         ldr     x1, [x19, #CTX_DIM]
         lsl     x1, x1, #2
@@ -2575,8 +2618,7 @@ q35_mixn:
         add     x0, x21, #1                     // up
         mov     x1, x20
         mov     x2, x22
-        mov     x3, #0
-        bl      npu_mm_in
+        bl      npu_mm_ins
         ADR_L   x0, q35_grp_item
         add     x1, x20, #3
         lsr     x1, x1, #2
@@ -2601,8 +2643,7 @@ q35_mixn:
         mov     x0, x25
         mov     x1, x20
         mov     x2, x22
-        mov     x3, #0
-        bl      npu_mm_in
+        bl      npu_mm_ins
         add     x1, x20, #3
         lsr     x1, x1, #2                      // the pass's groups of four
         ADR_L   x9, tp_n_threads                // tokens: equal parts of up to
@@ -4802,7 +4843,7 @@ dn_par:   .skip 64                              // the heads' job (dn_head_item)
 snp:      .skip 32                              // q35_snap_item's slots, snapshot, bytes, restore
 q35_cut:  .skip 16                              // --serve: a snapshot inside the prompt: its
                                                 // position, its buffer (0: none)
-qp:       .skip 200                             // q35_prefill's layer and pass
+qp:       .skip QP_SZ                             // q35_prefill's layer and pass
 qp_ba:    .skip 512 * NPU_BATCH                 // b, a [token][128] (passes of
 qp_gates: .skip 512 * NPU_BATCH                 // NPU_BATCH tokens with the NPU),
                                                 // beta [64], decay [64] a token

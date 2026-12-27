@@ -369,7 +369,8 @@
         .global npu_ring, npu_ring_bg
         .global npu_init, npu_mm_in, npu_mm_run, npu_pack_rows, npu_gather
         .global npu_scatter, npu_gather4, npu_scatter4, g_npu_on, fb_npu
-        .global npu_mm_go, npu_mm_end, npu_lines4
+        .global npu_mm_go, npu_mm_end, npu_lines4, npu_mm_ins, npu_slot, npu_herr
+        .global npu_ring_chunk
         .global npu_mm_submit, npu_mm_wait, npu_mm_post, npu_use, npu_hok, npu_pipe_ok
         .global npu_finite, npu_prompt_save, npu_prompt_reset, npa_rewind
         .global npa_pass, npa_half, npa_use, npa_head, npa_qk_submit, npa_pv_submit
@@ -991,16 +992,28 @@ npu_init:
         stp     q0, q1, [x10], #32
         subs    x11, x11, #32
         b.ne    1b
-        // buffers: per IOMMU domain those of a pass in two slots (NPU_BATCH
-        // tokens, and NPU_BATCH / 2 for the second half of a pipelined pass);
-        // the layers' weights fill the domains in order. First the memory:
-        // the weights are pinned
+        // buffers: per IOMMU domain those of a pass in each slot (NPU_BATCH
+        // tokens; slot 1 of a model without DeltaNet layers NPU_BATCH / 2,
+        // for the second half of a pipelined pass, and no more slots); the
+        // layers' weights fill the domains in order. First the memory: the
+        // weights are pinned
         mov     x0, #NPU_BATCH
         ADR_L   x1, npu_io
         bl      npu_sizes
-        mov     x0, #(NPU_BATCH / 2)
         ADR_L   x1, npu_io + (NB_N * 8)
+        ldr     x9, [x19, #CTX_IS_HYB]
+        cbnz    x9, 1f
+        mov     x0, #(NPU_BATCH / 2)
         bl      npu_sizes
+        b       3f
+1:      ADR_L   x9, fl_most             // v6, v7: passes in flight (flow.s)
+        ldr     x7, [x9]
+2:      subs    x7, x7, #1
+        b.ls    3f
+        bl      npu_sizes
+        add     x1, x1, #(NB_N * 8)
+        b       2b
+3:
         // the attention: the tokens slot 0 holds (the pass, or its first half
         // when it runs as two) and slot 1 (the second half)
         ldr     x0, [sp, #96]           // B
@@ -1110,11 +1123,11 @@ npu_init:
         mov     x9, #NPU_DOM_MIB        // layers per domain: the driver's
         lsl     x9, x9, #20             // buffers are unaligned, so the domain's
         ADR_L   x10, npu_io             // addresses but those of the pass
-        mov     x11, #0                 // buffers of the two slots
+        mov     x11, #0                 // buffers of the slots
 3:      ldr     x12, [x10, x11, lsl #3]
         sub     x9, x9, x12
         add     x11, x11, #1
-        cmp     x11, #(2 * NB_N)
+        cmp     x11, #(NPU_SLOTS * NB_N)
         b.lo    3b
         ADR_L   x10, npu_ple
         ldr     x10, [x10]
@@ -1405,9 +1418,9 @@ npu_init:
 43:     mov     x22, #0                 // the lines of the pass buffers out of
         ADR_L   x9, npu_ndom            // the caches before the first job: a
         ldr     x23, [x9]               // dirty one left since their pages were
-        lsl     x23, x23, #1            // allocated could reach memory over
-        mov     x9, #NB_N               // what the NPU writes there (about 1 %
-        mul     x23, x23, x9            // of runs on one core: another layer 0)
+        mov     x9, #(NPU_SLOTS * NB_N) // allocated could reach memory over
+        mul     x23, x23, x9            // what the NPU writes there (about 1 %
+                                        // of runs on one core: another layer 0)
 5:      cmp     x22, x23
         b.hs    6f
         ADR_L   x9, npu_bufs
@@ -1647,15 +1660,15 @@ npu_sizes:
         ret
 
 // int npu_dom_open(uint64 d x0) -> 0, else an error: the buffers of a pass
-// in both slots (sizes in npu_io) in IOMMU domain d, at npu_bufs +
-// (2 d + slot) * NB_DSZ
+// in every slot (sizes in npu_io) in IOMMU domain d, at npu_bufs +
+// (NPU_SLOTS d + slot) * NB_DSZ
 npu_dom_open:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         mov     x19, x0
         ADR_L   x20, npu_bufs
-        mov     x9, #(2 * NB_DSZ)
+        mov     x9, #(NPU_SLOTS * NB_DSZ)
         madd    x20, x19, x9, x20
         ADR_L   x21, npu_io
         mov     x22, #0                 // NB_IN, NB_OUT, NB_RC, NB_TASK, NB_ATT
@@ -1677,7 +1690,7 @@ npu_dom_open:
         bl      npu_alloc
         cbnz    x0, 9f
 2:      add     x22, x22, #1
-        cmp     x22, #(2 * NB_N)
+        cmp     x22, #(NPU_SLOTS * NB_N)
         b.lo    1b
         mov     x0, #0
 9:      ldp     x21, x22, [sp, #32]
@@ -1872,7 +1885,7 @@ npu_release:
         mov     x0, #0
         bl      nx_init
         ADR_L   x19, npu_bufs           // npu_wbufs follows it
-        mov     x20, #(NPU_MAX_DOM * 2 * NB_N + MAX_LAYERS + 1 + 3)
+        mov     x20, #(NPU_MAX_DOM * NPU_SLOTS * NB_N + MAX_LAYERS + 1 + 3)
 1:      ldr     x0, [x19, #NB_PTR]
         cbz     x0, 2f
         ldr     x1, [x19, #NB_SIZE]
@@ -2953,15 +2966,19 @@ npu_ring_ready:
         ret
 
 // uint64 npu_ring_chunk(void) -> 1 when it converted, else 0: while the NPU
-// runs the last job (npu_mm_end), a claim for each thread of the pool, as long
+// runs a job (npu_mm_end, flow.s), a claim for each thread of the pool, as long
 // as the open list has items left and, with side threads, no more than
 // npu_rq says. Nothing during a job of a RING_SKIP matmul.
 npu_ring_chunk:
         ADR_L   x9, npu_ring
         ldr     x9, [x9]
         cbz     x9, 8f
-        ADR_L   x9, npu_ml
-        ldr     x10, [x9, #8]           // the job's matmul
+        ADR_L   x9, npu_hdone           // the one after those that are done:
+        ldr     w10, [x9]
+        add     w10, w10, #1
+        and     x10, x10, #(NPU_HQ - 1)
+        ADR_L   x9, npu_hm              // its matmul
+        ldr     x10, [x9, x10, lsl #3]
         mov     x11, #RING_SKIP
         lsr     x11, x11, x10
         tbnz    x11, #0, 8f
@@ -3309,15 +3326,19 @@ npu_task:
 
 // void npu_mm_in(uint64 m x0, uint64 B x1, uint64 layer x2, uint64 slot x3):
 // a pass of B tokens through matmul m (0 Q/K/V, 1 O, 2 gate/up, 3 down) of a
-// layer (or PLE's: NPU_M_PLE of NPU_L_PLE), in slot 0 or 1 (a pipelined pass
-// runs its two halves in the two slots; slot 1 holds NPU_BATCH / 2 tokens):
-// its tiles in npu_st_s, and the layout of its input, the slot's input buffer
-// in the layer's IOMMU domain, in npk_s and npk for the items that write it
-// (npu_scatter)
+// layer (or PLE's: NPU_M_PLE of NPU_L_PLE), in one of the slots (a pipelined
+// pass runs its two halves in slots 0 and 1, of which slot 1 holds NPU_BATCH /
+// 2 tokens; the passes that flow.s has in flight have one each): its tiles in
+// npu_st_s, and the layout of its input, the slot's input buffer in the
+// layer's IOMMU domain, in npk_s and npk for the items that write it
+// (npu_scatter). npu_mm_ins: in the slot of the pass under way (npu_slot).
+npu_mm_ins:
+        ADR_L   x9, npu_slot
+        ldr     x3, [x9]
 npu_mm_in:
         ADR_L   x9, npu_ldom
         ldrb    w12, [x9, x2]
-        add     x12, x3, x12, lsl #1    // domain * 2 + slot
+        add     x12, x3, x12, lsl #NPU_SLOT_SH // domain * NPU_SLOTS + slot
         mov     x9, #NB_DSZ
         ADR_L   x13, npu_bufs
         madd    x12, x12, x9, x13       // the slot's buffers in the domain
@@ -3472,9 +3493,13 @@ npu_mm_submit:
         add     x9, x9, x1, lsl #6
         str     x9, [sp, #MM_ST]
         ldr     x19, [x9]               // x19 = the matmul
-        ldr     x10, [x9, #56]          // the job's layer and m (npu_ring_chunk)
-        ADR_L   x11, npu_ml
-        stp     x20, x10, [x11]
+        ldr     x10, [x9, #56]          // m, at the number that the job gets
+        ADR_L   x11, npu_hgen           // (npu_kick), for npu_ring_chunk
+        ldr     w11, [x11]
+        add     w11, w11, #1
+        and     x11, x11, #(NPU_HQ - 1)
+        ADR_L   x12, npu_hm
+        str     x10, [x12, x11, lsl #3]
         ldp     x23, x24, [x9, #16]     // x23 = tiles, x24 = Mt
         ldp     x21, x22, [x19, #NK_K]  // x21 = K, x22 = N
         .ifdef NPU_PROF
@@ -3489,7 +3514,7 @@ npu_mm_submit:
         ldrb    w10, [x9, x20]
         str     x10, [sp, #MM_DOM]
         ldr     x11, [sp, #MM_SLOT]
-        add     x10, x11, x10, lsl #1
+        add     x10, x11, x10, lsl #NPU_SLOT_SH
         ADR_L   x28, npu_bufs           // x28 = the slot's buffers in the domain
         mov     x9, #NB_DSZ
         madd    x28, x10, x9, x28
@@ -3751,19 +3776,19 @@ npu_xj_go:
         mov     x0, #0
         b       npu_kick
 
-// void npu_kick(uint64 slot x0, struct rknpu_submit *s x1): the job to the
+// void npu_kick(uint64 slot x0, struct rknpu_submit *s x1): one more job, after
+// those kicked before it (NPU_HQ at most that are not done), to the
 // helper thread (npu_hreq), or the blocking submit here without one; either
 // way npu_hdone reaches npu_hgen when the job is done, its result in npu_hres
 npu_kick:
         stp     x29, x30, [sp, #-16]!
-        ADR_L   x9, npu_hslot
-        str     x0, [x9]
-        ADR_L   x9, npu_hsub
-        str     x1, [x9]
         ADR_L   x9, npu_hgen
         ldr     w10, [x9]
         add     w10, w10, #1
         str     w10, [x9]
+        ADR_L   x9, npu_hsub            // the queue: a job at its number
+        and     x11, x10, #(NPU_HQ - 1)
+        str     x1, [x9, x11, lsl #3]
         dsb     sy                      // the uncached lists are written
         ADR_L   x9, npu_hok
         ldr     x9, [x9]
@@ -3781,7 +3806,10 @@ npu_kick:
         SYSCALL SYS_ioctl
         ADR_L   x9, npu_hres
         str     x0, [x9]
-        ADR_L   x9, npu_hgen
+        cbz     x0, 2f
+        ADR_L   x9, npu_herr
+        str     x0, [x9]
+2:      ADR_L   x9, npu_hgen
         ldr     w10, [x9]
         ADR_L   x9, npu_hdone
         str     w10, [x9]
@@ -3789,7 +3817,8 @@ npu_kick:
         ret
 
 // int npu_mm_wait(void) -> 0, else the ioctl's error: the job of the last
-// npu_mm_submit done (asleep on npu_hdone meanwhile, which the helper wakes)
+// npu_mm_submit done, and with it all before it (asleep on npu_hdone
+// meanwhile, which the helper wakes)
 npu_mm_wait:
         stp     x29, x30, [sp, #-32]!
         stp     x19, x20, [sp, #16]
@@ -3835,11 +3864,12 @@ npu_mm_post:
         b       npu_cm
 
 // int npu_mm_run(uint64 layer x0) -> 0, else the ioctl's error: the matmul
-// of npu_mm_in in slot 0, waited for; then npu_up describes its outputs (and
-// npk the slot's last input). Its two halves for a caller whose threads have
-// work that needs neither the matmul's input buffer nor its outputs:
+// of npu_mm_ins in its slot, waited for; then npu_up describes its outputs
+// (and npk the slot's last input). Its two halves for a caller whose threads
+// have work that needs neither the matmul's input buffer nor its outputs:
 // npu_mm_go (the start), then that work, then npu_mm_end (the wait, and
-// while the job runs the ring's conversions: npu_ring_chunk).
+// while the job runs the ring's conversions: npu_ring_chunk; with several
+// passes in flight, steps of the others: fl_wait).
 npu_mm_run:
         stp     x29, x30, [sp, #-16]!
         bl      npu_mm_go
@@ -3850,13 +3880,19 @@ npu_mm_run:
 // void npu_mm_go(uint64 layer x0): npu_mm_run's start
 npu_mm_go:
         stp     x29, x30, [sp, #-16]!
-        mov     x1, #0
+        ADR_L   x9, npu_slot
+        ldr     x1, [x9]
         bl      npu_mm_submit
         ldp     x29, x30, [sp], #16
         ret
 
 // int npu_mm_end(void) -> 0, else the ioctl's error: npu_mm_run's wait
 npu_mm_end:
+        ADR_L   x9, fl_act              // passes in flight (flow.s), but where
+        ldp     x9, x10, [x9]           // they wait in place
+        cmp     x9, #0
+        ccmp    x10, #0, #0, ne
+        b.eq    fl_wait
         stp     x29, x30, [sp, #-32]!
 1:      ADR_L   x9, npu_hgen            // while the job runs: the ring's
         ldr     w10, [x9]               // conversions, a chunk at a time
@@ -3864,9 +3900,13 @@ npu_mm_end:
         ldar    w11, [x9]
         cmp     w10, w11
         b.eq    2f
+        bl      wv_chunk                // the GPU's next part (wave.s), short
+        cbnz    x0, 1b
         bl      npu_ring_chunk
         cbnz    x0, 1b
         bl      me_chunk                // or the GPU's next groups (early.s)
+        cbnz    x0, 1b
+        bl      wv_help                 // or small ones of a part's (wave.s)
         cbnz    x0, 1b
 2:      bl      npu_mm_wait
         cbnz    x0, 9f
@@ -3874,7 +3914,8 @@ npu_mm_end:
         bl      sys_clock_ns
         str     x0, [sp, #16]
         .endif
-        mov     x0, #0
+        ADR_L   x9, npu_slot
+        ldr     x0, [x9]
         bl      npu_mm_post
         .ifdef NPU_PROF
         bl      sys_clock_ns
@@ -3889,7 +3930,8 @@ npu_mm_end:
         add     x1, x1, x0
         str     x1, [x9, #32]
         .endif
-        mov     x0, #0
+        ADR_L   x9, npu_slot
+        ldr     x0, [x9]
         bl      npu_use
         mov     x0, #0
 9:      ldp     x29, x30, [sp], #32
@@ -3922,9 +3964,10 @@ npu_helper_start:
 9:      ldp     x29, x30, [sp], #16
         ret
 
-// The helper: asleep on npu_hreq until npu_kick raises it, then the submit
-// ioctl (the driver returns when the NPU is done), its result to npu_hres,
-// npu_hdone = the job, and a wake for the main thread
+// The helper: asleep on npu_hreq until npu_kick raises it, then per job, in
+// their order, the submit ioctl (the driver returns when the NPU is done), its
+// result to npu_hres (and an error to npu_herr, where it stays), npu_hdone =
+// the job, and a wake for the main thread
 npu_helper_main:
         mov     w19, #0                 // the last job it ran
         ADR_L   x20, npu_hreq
@@ -3937,16 +3980,20 @@ npu_helper_main:
         mov     x3, #0
         SYSCALL SYS_futex
         b       1b
-2:      mov     w19, w0
+2:      add     w19, w19, #1            // the next one
         ADR_L   x9, npu_fd
         ldr     x0, [x9]
         ldr     x1, =NPU_IOC_SUBMIT
         ADR_L   x9, npu_hsub
-        ldr     x2, [x9]
+        and     x10, x19, #(NPU_HQ - 1)
+        ldr     x2, [x9, x10, lsl #3]
         SYSCALL SYS_ioctl
         ADR_L   x9, npu_hres
         str     x0, [x9]
-        ADR_L   x0, npu_hdone
+        cbz     x0, 3f
+        ADR_L   x9, npu_herr
+        str     x0, [x9]
+3:      ADR_L   x0, npu_hdone
         stlr    w19, [x0]               // after the result
         mov     x1, #FUTEX_WAKE_PRIVATE
         mov     x2, #1
@@ -4160,7 +4207,7 @@ npa_use:
         str     q0, [x10, #64]
         ADR_L   x9, npu_ldom
         ldrb    w11, [x9, x0]
-        add     x11, x1, x11, lsl #1    // domain * 2 + slot
+        add     x11, x1, x11, lsl #NPU_SLOT_SH // domain * NPU_SLOTS + slot
         mov     x9, #NB_DSZ
         ADR_L   x12, npu_bufs
         madd    x12, x11, x9, x12
@@ -4496,7 +4543,7 @@ npa_submit:
         ADR_L   x9, npu_ldom
         ldrb    w10, [x9, x20]
         str     x10, [sp, #NS_DOM]
-        add     x10, x21, x10, lsl #1
+        add     x10, x21, x10, lsl #NPU_SLOT_SH
         mov     x9, #NB_DSZ
         ADR_L   x28, npu_bufs
         madd    x28, x10, x9, x28       // x28 = the slot's buffers in the domain
@@ -5375,7 +5422,7 @@ npu_heap_fd: .quad -1                   // the system dma-heap while npu_init ru
 
         .bss
         .balign 64
-npu_bufs:  .skip NPU_MAX_DOM * 2 * NB_DSZ // the buffers of a pass, per domain
+npu_bufs:  .skip NPU_MAX_DOM * NPU_SLOTS * NB_DSZ // the buffers of a pass, per domain
                                         // and slot
 npu_wbufs: .skip (MAX_LAYERS + 1) * NB_SZ // weights, one buffer per layer, and PLE's
                                         // (follows npu_bufs: npu_release)
@@ -5388,7 +5435,7 @@ npu_kinds_r: .skip NPU_NK * NK_SZ      // those of the ring's layers (npu_ring_l
 npu_kinds_t: .skip NK_SZ
 npu_nmm:   .skip 8                      // matmuls of a layer there: 4, 2 with experts (v5),
                                         // 9 in v7 (4 not in the block: 0's place)
-npu_io:    .skip 2 * NB_N * 8           // sizes of the buffers of slot 0, 1 (as NB_IN ..)
+npu_io:    .skip NPU_SLOTS * NB_N * 8   // sizes of the buffers of slot 0, 1 .. (as NB_IN ..)
 npu_ndom:  .skip 8                      // domains in use
 npu_ldom:  .skip MAX_LAYERS + 1         // domain of each layer, 0 of PLE's block
 npu_wa_list: .skip MAX_LAYERS           // layers without weight buffers yet
@@ -5399,15 +5446,16 @@ npk:       .skip 40                     // input of the pass for the items: rows
                                         // (npu_pack_rows), K, Mt, input buffer
 npu_up:    .skip 32                     // outputs for the items: buffer, Mt, N, bytes
                                         // (32 bits) and npu_copies (32 bits)
-npk_s:     .skip 2 * 40                 // per slot: npk of its next matmul
-npu_up_s:  .skip 2 * 32                 // npu_up of its last matmul
-npu_st_s:  .skip 2 * 64                 // its pass (npu_mm_in): matmul, B, tiles, Mt,
+npk_s:     .skip NPU_SLOTS * 40         // per slot: npk of its next matmul
+npu_up_s:  .skip NPU_SLOTS * 32         // npu_up of its last matmul
+npu_st_s:  .skip NPU_SLOTS * 64         // its pass (npu_mm_in): matmul, B, tiles, Mt,
                                         // parts, K', bytes of the outputs, m
-npu_sub:   .skip 2 * 112                // its struct rknpu_submit
-npu_hsub:  .skip 8                      // the helper's job: struct, slot, result,
-npu_hslot: .skip 8                      // generation of the last kick (main thread)
-npu_hres:  .skip 8
-npu_hgen:  .skip 8
+npu_sub:   .skip NPU_SLOTS * 112        // its struct rknpu_submit
+npu_slot:  .skip 8                      // the slot of the pass under way (flow.s), else 0
+npu_hsub:  .skip NPU_HQ * 8             // the helper's queue: the jobs' structs
+npu_hres:  .skip 8                      // the last job's result
+npu_herr:  .skip 8                      // the last error of one, 0: none so far
+npu_hgen:  .skip 8                      // the number of the last kick (main thread)
 npu_hok:   .skip 8                      // the helper thread runs
         .balign 64
 npu_hreq:  .skip 64                     // generation kicked (futex word of the helper)
@@ -5434,7 +5482,7 @@ npu_rm:    .skip (RM_N + 1) * RM_SZ     // the list's matmuls
         .balign 64
 npu_rclaim: .skip 64                    // its number << 48, items << 24, next item
 npu_rdone: .skip 64                     // items done
-npu_ml:    .skip 16                     // the last job's layer and matmul
+npu_hm:    .skip NPU_HQ * 8             // the matmuls of the jobs in the queue
         .ifdef MOE_PROF
 npu_ring_ns: .skip 16                   // conversion ns: all, before a matmul
 npu_rcnt:  .skip 24                     // groups of 16 rows converted: by the side

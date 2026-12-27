@@ -26,7 +26,7 @@
         .global moe_dot, moe_dot4, moe_dot4_bf16, moe_axpy, moe_repack, moe_rowbytes
         .global repack_rows, load_all
         .global moe_own_item, mo_st, mo_open, moe_dot4_a16, moe_nsel_item, mr_npu, mr_router
-        .global moe_group, moe_q8_item
+        .global moe_group, moe_q8_item, moe_acc_item
         .global mo_ends
 
 // uint32 moe_validate(const void *hdr x0, uint64 size x1) -> w0 = 0, or 1:
@@ -3263,6 +3263,8 @@ mp_names: .ascii " router\0 quant\0\0 gu\0\0\0\0\0 silu\0\0\0 down\0\0\0 copy\0\
         .ascii " dmix\0\0\0 dproj\0\0 dba\0\0\0\0 dgates\0 dcore\0\0 do\0\0\0\0\0 dmlpmx\0 dple\0\0\0"
         .ascii " dqprep\0 dscore\0 dselct\0 dgathr\0 qsel\0\0\0 qatt\0\0\0 d38\0\0\0\0 d39\0\0\0\0"
         .ascii " mxin\0\0\0 mxnorm\0 mxdown\0 mxlo\0\0\0 mxup\0\0\0 mxmean\0 dqgate\0 d47\0\0\0\0"
+        .ascii " fc1\0\0\0\0 fc2\0\0\0\0 fc3\0\0\0\0 fc4\0\0\0\0 fc5\0\0\0\0 fc6\0\0\0\0 fc7\0\0\0\0 fc8\0\0\0\0"
+        .ascii " fc9\0\0\0\0 fswtch\0 fwait\0\0"
 mp_nl:  .asciz " ms\n"
         .text
         .endif

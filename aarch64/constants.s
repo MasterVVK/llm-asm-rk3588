@@ -180,9 +180,13 @@
         .equ MOE_MAX_USED,      16
         .equ MO_AREAS,          9               // threads that run groups at most (moe.s):
                                                 // eight and the GPU's (gxdirect.s)
+        .equ WV_BAD, 48                 // groups of a part under way on the GPU at most (wave.s)
         .ifndef GD_LIMIT_S
         .equ GD_LIMIT_S,        10              // s that the GPU's thread may take for what
         .endif                                  // it has (gxdirect.s, early.s)
+        .equ WV_G,              4               // parts of a prompt at most (wave.s)
+        .equ GDJ_Q8,            24              // a job of the GPU's (gxdirect.s): buf_mq8,
+        .equ GDJ_SZ,            64              // buf_my; its bytes
         .equ ME_MIN,            8               // pairs of a group at least that a prompt's
                                                 // earlier passes give (early.s; CTX_BUF_MGRP)
         .equ HDR_MAGIC,         0
@@ -249,6 +253,9 @@
                                                 // time (main.s: pr_part), and the
         .equ RUN_MAX,           (RUN_TOKENS + RUN_TOKENS / 2) // most of a run
         .equ GX_SHARE_AUTO,     255             // --gpu-share auto (gpux.s)
+        .equ NPU_SLOT_SH, 2             // log2 of NPU_SLOTS: the passes that the
+        .equ NPU_SLOTS, (1 << NPU_SLOT_SH) // NPU has buffers for (npu_mm_in)
+        .equ NPU_HQ,    8               // its helper's queue (npu_kick)
         .equ NPU_BATCH,         256             // with --npu (npu.s): the fp16 tiles of
                                                 // the NPU need passes of a few hundred
         .equ NPU_MIN_B,         16              // smaller passes stay on the CPU
@@ -520,7 +527,7 @@
 // s of moe_prof (moe.s), printed after the prompt by moe_prof_print; x0-x3
 // and the flags kept. Slots 0-8 and 15: the prompt of a model with experts,
 // 9-14 generation, 16-23 the steps of q35_prefill (v6)
-        .equ MPROF_LAST, (8 * 48)       // moe_prof: the last mark after the slots
+        .equ MPROF_LAST, (8 * 64)       // moe_prof: the last mark after the slots
         .equ TOKP_MAX, 4096             // tok_prof_mark: marks of generation's tokens
         .macro MPROF s
         .ifdef MOE_PROF
@@ -536,6 +543,26 @@
         ldr     x2, [x1, #(8 * \s)]
         add     x2, x2, x0
         str     x2, [x1, #(8 * \s)]
+        msr     nzcv, x3
+        ldp     x2, x3, [sp, #16]
+        ldp     x0, x1, [sp], #32
+        .endif
+        .endm
+
+        .macro MPROFR r                 // MPROF into the slot in a register
+        .ifdef MOE_PROF
+        stp     x0, x1, [sp, #-32]!
+        stp     x2, x3, [sp, #16]
+        mrs     x3, nzcv
+        mrs     x0, cntvct_el0
+        adrp    x1, moe_prof
+        add     x1, x1, :lo12:moe_prof
+        ldr     x2, [x1, #MPROF_LAST]
+        str     x0, [x1, #MPROF_LAST]
+        sub     x0, x0, x2
+        ldr     x2, [x1, \r, lsl #3]
+        add     x2, x2, x0
+        str     x2, [x1, \r, lsl #3]
         msr     nzcv, x3
         ldp     x2, x3, [sp, #16]
         ldp     x0, x1, [sp], #32
@@ -669,3 +696,21 @@
         .ifndef PF4                     // the prefetch distance of the GEMV copies for four or
         .equ    PF4, 512                // more A76 (bytes of weights ahead): 512 by the board's
         .endif                          // decode shapes (window 83's dkbench), 1024 before
+
+// q35_prefill's frame (q35.s), which each pass in flight has a copy of (flow.s),
+// and the bytes of the records of a pass: qp (q35.s), q4pp (q4.s)
+        .equ QF_TOKS,     96
+        .equ QF_LOGITS,   104
+        .equ QF_SAVE_BX,  112
+        .equ QF_SAVE_BXB, 120
+        .equ QF_SAVE_Q,   128
+        .equ QF_SAVE_ATT, 136
+        .equ QF_PASS,     144             // NPU: tokens per pass; 0: the CPU;
+        .equ QF_CPUP,     152             // the CPU's tokens per pass; then both
+        .equ QF_PASS2,    160             // for the passes from QF_CUT on
+        .equ QF_START,    176             // the first position
+        .equ QF_SAVE_N,   184             // the attention's items (across gpux_amode)
+        .equ QF_CUT,      192             // a snapshot's position (q35_cut), or n
+        .equ QF_SZ,       208
+        .equ QP_SZ,       200
+        .equ PP_SZ,       184
