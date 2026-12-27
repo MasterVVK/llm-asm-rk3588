@@ -204,8 +204,9 @@ fl_took:
 
 // uint64 fl_next(void) -> x0: a pass of the layer is done, its loop goes on at
 // this position: the next one's, or the prompt's end once all of them are done
-// (fl_act = 0 then). A pass on a stack of flow.s with none left to begin does
-// not come back; the loop's own waits for the others.
+// (fl_act = 0 then). A pass on a stack of flow.s does not come back when none is
+// left to begin, or (fl_pol bit 0) when one in flight can go on now: that one
+// goes first. The loop's own stack waits then, and asks again.
 fl_next:
         stp     x29, x30, [sp, #-16]!
         .ifdef MOE_PROF
@@ -214,7 +215,25 @@ fl_next:
         .endif
 1:      bl      fl_njob
         bl      fl_may
-        cbnz    x0, 8f
+        // The same stack can start another pass without visiting fl_sched.
+        // Yield it if a suspended pass could resume now.
+        cbz     x0, .Lfl_yield
+        cbz     x1, 8f
+        ADR_L   x9, fl_pol
+        ldr     x9, [x9]
+        tbz     x9, #0, 8f
+        stp     x19, x20, [sp, #-32]!
+        stp     x21, x1, [sp, #16]
+        mov     x21, x9
+        bl      gn_look
+        ADR_L   x19, fl_recs
+        ADR_L   x9, npu_hdone
+        ldar    w20, [x9]
+        bl      fl_pick
+        ldp     x21, x1, [sp, #16]
+        ldp     x19, x20, [sp], #32
+        cbz     x0, 8f
+.Lfl_yield:
         ADR_L   x9, fl_cur
         ldr     x9, [x9]
         ldr     x10, [x9, #FB_SLOT]
@@ -466,8 +485,9 @@ fl_sched:
         ret
 
 // fl_new: a new pass in a free record (one of the first fl_most), or the loop's
-// own goes on with it when it waits for the others' end (after a snapshot's
-// position: fl_next): it does not return then; without one it does. A free
+// own goes on with it when it waits (fl_next: for the others' end, after a
+// snapshot's position, or for one that went first): it does not return then;
+// without one it does. A free
 // one's stack begins with a copy of q35_prefill's frame; the globals of a pass
 // that are not its layer's it sets itself.
 fl_new:

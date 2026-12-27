@@ -113,11 +113,15 @@
         sub     \a, \a, \t, lsl #2
         .endm
 
-// void wv_choose(uint64 tokens x11): with --wave auto the order of the prompt's
-// passes by the tokens to run. Measured on RK3588: up to 900 of them the passes one
-// after the other, with DeltaNet on the threads, are the fastest; from 1100 on
-// passes that overlap (flow.s), with DeltaNet's steps on the GPU (gxdn.s). Keeps all
-// but x9, x10, x12, x13.
+// uint64 wv_choose(uint64 tokens x11) -> x11: with --wave auto the order of the
+// prompt's passes by the tokens to run. From WV_LONG on, or with 0 as without
+// --wave: the tokens stay, and then the passes overlap with the earliest one that
+// is ready going on first (flow.s), DeltaNet's steps are the GPU's (gxdn.s), and
+// there are two parts. Fewer: 0, the experts and the logits as without --wave,
+// but one pass after the other: there, with the GPU, that is faster than passes
+// that overlap. No GPU (from the start, or after a failure), or no stacks for
+// the passes (fl_init), or 0 tokens: 0, all as without --wave. Set anew for every
+// run. Leaf, keeps all but x9, x10, x12, x13.
         .ifndef WV_LONG
         .equ WV_LONG,           1000
         .endif
@@ -131,12 +135,27 @@ wv_choose:
         cbnz    x12, 1f
         ldr     x12, [x9]
         str     x12, [x10]
-1:      cmp     x11, #WV_LONG
-        cset    x13, hs
-        csinc   x12, x12, xzr, hs
+1:      ADR_L   x10, gd_on
+        ldr     x10, [x10]
+        cmp     x10, #0
+        ccmp    x11, #0, #4, ne                 // (4: eq)
+        csel    x13, x12, xzr, ne               // the passes in flight, or 0
+        cmp     x11, #WV_LONG
+        ccmp    x13, #0, #4, lo
+        csinc   x10, x12, xzr, eq               // short, on the GPU: 1
+        str     x10, [x9]
+        cmp     x11, #WV_LONG
+        ccmp    x13, #1, #0, hs                 // (0: ls)
+        cset    x12, hi
+        ADR_L   x9, fl_pol
         str     x12, [x9]
         ADR_L   x9, gn_opt
-        str     x13, [x9]
+        str     x12, [x9]
+        cmp     x12, #0
+        csel    x11, x11, xzr, ne
+        mov     x12, #2
+        ADR_L   x9, wv_opt
+        str     x12, [x9]                       // (wv_hopt stays)
 9:      ret
 
 // void wv_begin(uint64 start x0, uint64 end x1, uint64 cut x2, const uint64

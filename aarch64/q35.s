@@ -1095,7 +1095,17 @@ q35_prefill:
         cmp     x10, #0
         ccmp    x11, #NPU_MIN_B, #0, ne
         csel    x24, x3, xzr, hs
-        bl      wv_choose                       // (--wave auto)
+        sub     x12, x23, x4                    // --wave auto: a snapshot cuts them
+        subs    x13, x20, x23                   // in two. A piece so small that the
+        csel    x13, x13, x12, ne               // CPU makes it leaves a prompt with
+        cmp     x13, x12                        // no parts (wv_begin), and passes
+        csel    x12, x13, x12, lo               // that overlap are for those: then
+        ADR_L   x9, wv_auto                     // the order is the one without
+        ldr     x9, [x9]                        // --wave, whatever the length
+        cmp     x9, #0
+        ccmp    x12, #NPU_MIN_B, #2, ne         // (2: hs)
+        csel    x11, x11, xzr, hs
+        bl      wv_choose                       // (--wave auto; 0: as without)
         ADR_L   x9, gd_aopt                     // more of them than a pass: with
         ldr     x9, [x9]                        // --gpu-ahead the GPU starts
         cmp     x11, x24                        // while the passes run
