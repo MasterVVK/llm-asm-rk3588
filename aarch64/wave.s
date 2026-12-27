@@ -35,7 +35,7 @@
         .global wv_begin, wv_layer, wv_in, wv_out, wv_chunk
         .global wv_take, wv_took, wv_fail, wv_help, wv_ready
         .global wv_span_rows, wv_sumx, wv_base
-        .global wv_opt, wv_np, wv_cur, wv_hopt, wv_auto, wv_most, wv_choose
+        .global wv_opt, wv_np, wv_cur, wv_hopt, wv_auto, wv_from, wv_most, wv_choose
 
         .equ WV_B,      32                      // pairs of a group (moe.s: MO_B)
         .equ WV_K,      64                      // the experts' order: by pairs / 8
@@ -117,9 +117,10 @@
         .endm
 
 // uint64 wv_choose(uint64 tokens x11) -> x11: with --wave auto the order of the
-// prompt's passes by the tokens to run. From WV_LONG on, keep the count,
+// prompt's passes by the tokens to run. From wv_from on (WV_LONG, or what
+// --wave-from says), keep the count,
 // overlap passes with the earliest ready one first (flow.s), let the GPU
-// run DeltaNet's steps (gxdn.s) and ask for two parts. Below WV_LONG with
+// run DeltaNet's steps (gxdn.s) and ask for two parts. Below it with
 // the GPU, run one pass at a time and return 0. With x11 = 0 or no GPU,
 // restore the pass limit and return 0. All zero returns in auto clear
 // fl_pol and gn_opt. A later fl_init failure limits passes to one at once,
@@ -143,11 +144,15 @@ wv_choose:
         cmp     x10, #0
         ccmp    x11, #0, #4, ne                 // (4: eq)
         csel    x13, x12, xzr, ne               // the passes in flight, or 0
-        cmp     x11, #WV_LONG
+        ADR_L   x10, wv_from
+        ldr     x10, [x10]
+        cmp     x11, x10
         ccmp    x13, #0, #4, lo
         csinc   x10, x12, xzr, eq               // short, on the GPU: 1
         str     x10, [x9]
-        cmp     x11, #WV_LONG
+        ADR_L   x10, wv_from
+        ldr     x10, [x10]
+        cmp     x11, x10
         ccmp    x13, #1, #0, hs                 // (0: ls)
         cset    x12, hi
         ADR_L   x9, fl_pol
@@ -1052,6 +1057,10 @@ wv_fail:
         mov     x2, #0
         b       wv_took
 
+        .data
+        .balign 8
+wv_from: .quad  WV_LONG                         // --wave-from: --wave auto's long prompts
+                                                // have so many tokens to run at least
         .bss
         .balign 64
 wv_parts: .skip WV_G * WP_SZ

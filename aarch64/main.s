@@ -223,6 +223,7 @@ _start:
         FLAG    flg_gpudir, .Lopt_gpudir
         FLAG    flg_gpuahead, .Lopt_gpuahead
         FLAG    flg_wave, .Lopt_wave
+        FLAG    flg_wavefrom, .Lopt_wavefrom
         FLAG    flg_gpushare, .Lopt_gpushare
         FLAG    flg_gpumin, .Lopt_gpumin
         FLAG    flg_gpucpu, .Lopt_gpucpu
@@ -372,6 +373,16 @@ _start:
         str     x0, [x1]
         mov     x0, #1
         ADR_L   x1, gd_aopt
+        str     x0, [x1]
+        b       .Lnext
+.Lopt_wavefrom: NEXT_ARG x0              // --wave auto: the long prompts' order from
+        bl      parse_u64               // so many tokens on, more than a pass has
+        .ifndef WV_FROM_MIN             // (test builds: passes of fewer tokens)
+        .equ WV_FROM_MIN, (NPU_BATCH + 1)
+        .endif
+        cmp     x0, #WV_FROM_MIN
+        b.lo    .Lusage
+        ADR_L   x1, wv_from
         str     x0, [x1]
         b       .Lnext
 .Lopt_gpushare: NEXT_ARG x0              // gpux.s: percent of a layer's pairs,
@@ -3852,6 +3863,7 @@ flg_gpu: .asciz "--gpu"
 flg_gpudir: .asciz "--gpu-direct"
 flg_gpuahead: .asciz "--gpu-ahead"
 flg_wave: .asciz "--wave"
+flg_wavefrom: .asciz "--wave-from"
 flg_gpushare: .asciz "--gpu-share"
 str_auto:   .asciz "auto"
 flg_gpumin: .asciz "--gpu-min"
@@ -4013,6 +4025,7 @@ msg_usage:
         .ascii "                       --wave, their passes one after the other; longer ones go in 2 parts: there the passes\n"
         .ascii "                       overlap and the GPU makes DeltaNet's steps too, adding sums in another order. A long\n"
         .ascii "                       prompt run whole and one gone on with may differ in the last bits\n"
+        .ascii "  --wave-from <tokens> With --wave auto: the longer ones have so many tokens at least (default 1000; above 256)\n"
         .ascii "  --gpu-share <pct>    With --gpu: the GPU's percent of each layer's (token, expert) pairs (default auto: by the\n"
         .ascii "                       last layer's times; none in a Qwen4 prompt on the NPU, which is faster without the GPU,\n"
         .ascii "                       unless --gpu-dnh or --gpu-check is given)\n"
