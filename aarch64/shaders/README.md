@@ -21,6 +21,7 @@ the CPU's (`../results/gpu.txt`, GPU windows 6 to 11).
 | `aqk.vasm` | the prompt attention's scores q · K with the bits of the CPU's `ap_scores` and `ap_scores4`: a lane per FMA chain, the DOT4SUM adds as lane exchanges (`KERNELS.md` section 16); `-DXCH=rot16` builds the exchanges from whole-warp rotations only; on the board (GPU window 10) `aqk_d256` gave the CPU's bits at about 121 G FMA/s; `gpux.s` runs it for the prompt's attention |
 | `dnh.vasm` | Gated DeltaNet's heads over a prompt pass, the state in registers, with the bits of the CPU's `dn_head_core` before its gated norm (`KERNELS.md` section 17); `-DVARIANT=csel` (`dnh`) or `reload` (`dnh_rl`); the CPU's bits on the board (GPU window 11: 11.8 ms a pass of 256 tokens, 32 heads), half of the heads in the engine (`gxdnh.s`) |
 | `dnc.vasm`, `dnk.vasm`, `dnh4.vasm`, `dnn.vasm` | a DeltaNet layer's whole step between its two matmuls: convolution and silu, norms and products, the recurrence by four tokens, the gated norm (`KERNELS.md` section 21); `-DSIG=0`: silu for z (`dnn_silu`); what they share: `dn.inc`, `gate.inc` (the CPU's silu and sigmoid, also `swq8`'s) |
+| `ysum.vasm` | the sum over a token's experts, with the bits of the CPU's `moe_acc_item` (`KERNELS.md` section 20) |
 | `common.vinc` | clock reads and the probe record (included by the probes) |
 | `shaders.txt` | the variants to build: name, source, `-D` options |
 | `build.sh` | builds every variant into `build/shaders/` |

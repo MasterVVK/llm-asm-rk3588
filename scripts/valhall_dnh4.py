@@ -3,7 +3,7 @@
 """
 Gated DeltaNet's recurrence for four tokens at a time (aarch64/shaders/dnh4.vasm), checked offline:
 random k, q, v, gates and states, the kernel in the emulator against a NumPy model of the threads'
-steps (dnb_head4t in aarch64/q35.s: fused multiply-adds in the same order, the 128 rows' sums
+steps (dnt_h in aarch64/gxdnc.s: fused multiply-adds in the same order, the 128 rows' sums
 by 8 chains of 16), bit for bit. Nothing may be written outside the outputs. The
 model is also held against the recurrence token by token in fp64.
 
@@ -29,7 +29,7 @@ TEST_CASES = [(1, 0, 1, 1), (2, 17, 1, 2)]      # valhall_test.py's cases: group
 
 
 def sum16(a, b=None):
-    """The kernels' sums of 128 products (dnk, dnn; dnb_sum16 of the threads): 16 chains of 8 rows
+    """The kernels' sums of 128 products (dnk, dnn; dnt_dot of the threads): 16 chains of 8 rows
     from +0, then L + 8's to L's, L + 4's, L + 2's, L + 1's; over the last axis."""
     b = a if b is None else b
     a, b = (np.asarray(x, f32).reshape(x.shape[:-1] + (16, 8)) for x in (a, b))
@@ -73,7 +73,7 @@ def chains(S, w):
 
 
 def step(S, k, q, v, n):
-    """dnb_head4t: a head's four tokens: S [128][128] f32, v [4][128] -> S', o [4][128]."""
+    """dnt_h: a head's four tokens: S [128][128] f32, v [4][128] -> S', o [4][128]."""
     c = lambda x: np.full(D, x, f32)
     x, dl, o = [chains(S, k[t]) for t in range(4)], [], []
     L = {(1, 0): n[8], (2, 0): n[9], (3, 0): n[10], (2, 1): n[11], (3, 1): n[12], (3, 2): n[13]}

@@ -1807,7 +1807,7 @@ the same steps in the kernels' order for the threads: a job that fails is made b
 **Square root and quotient.** The CPU's `fsqrt` and `fdiv` round correctly, the GPU's `FRSQ` does not.
 `SQINV` (`dn.inc`) takes 1 / sqrt(x) from the bits by three Newton steps with fused multiply-adds, then the
 remainder s² - x once, and the same for the quotient c / s. For all 2^24 mantissas of x (both parities of
-the exponent) the root is the correctly rounded one, and so is the quotient for c = 1/sqrt(128); for c = 1
+the exponent; `valhall_dn7.py --roots`) the root is the correctly rounded one, and so is the quotient for c = 1/sqrt(128); for c = 1
 the one mantissa of s that is all ones misses by an ulp and is mended by hand.
 
 **Memory.** `dnc`'s input is a copy of the projection's outputs by planes (8 channels, a line of 16 bytes a
@@ -1816,5 +1816,6 @@ by messages: `[4 tokens][key head][k, q][token][4][8][4]`; v and o by columns, f
 states go from job to job without the CPU.
 
 `scripts/valhall_dn7.py` runs the four one after the other over the same memory against a NumPy model, bit
-for bit with everything between them; with `--threads` it does so with `gxdnc.s`. `scripts/valhall_dnh4.py`
-is `dnh4` alone, also against the plain recurrence in fp64 (within 5.1e-7 of it).
+for bit after each of them (`dnh4` with two of the heads, `dnn` then with the model's o for all of them); with
+`--threads` it does so with `gxdnc.s`. `scripts/valhall_dnh4.py`
+is `dnh4` alone, also against the plain recurrence in fp64 (within 1e-6 of it).

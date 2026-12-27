@@ -6,7 +6,7 @@
 ; wrote, one a pair, anywhere in the outputs' area.
 ;
 ; A lane does 4 columns of a token, so a warp 64 of the 2048 and 32 warps a token: every message
-; of a warp is 256 bytes in one piece, a line a quad. 13 messages are 52 cycles of the
+; of a warp is 256 bytes in one piece, a line a quad. 14 messages are 56 cycles of the
 ; load/store unit a warp, its 32 FMAs 16: the memory is what this waits for.
 ;
 ; Launch:

@@ -6,7 +6,7 @@
 ;   S'  = D04 S + sum i (D_i4 delta_i) k_i^T
 ; A column's sums over the 128 rows of S are 8 chains of 16 rows (segment s: rows 16 s ..), each
 ; from +0 in the order of the rows, and then ((0 + 4) + (2 + 6)) + ((1 + 5) + (3 + 7)): the
-; order that dnb_head4t of the threads has too, so either gives the same bits.
+; order that dnt_h of the threads has too, so either gives the same bits.
 ;
 ; A warp holds four columns of a head, C .. C + 3 = 4 p: lane L = 2 s + h keeps the rows of
 ; segment s of columns C + 2 h and C + 2 h + 1 in registers for the whole pass, and adds up the
@@ -196,7 +196,7 @@ group:
 .irp h, 0, 1
     FMA.f32 r{38 + \h}, r{38 + \h}, r47, 0x0.neg           ; delta 4
 .endr
-    SHADDX.u64.wait2 [r60:r61], kq, [r56:r57].w0, shift:0x0 ; the last group's store has read r40
+    SHADDX.u64.wait2 [r60:r61], kq, [r56:r57].w0, shift:0x0 ; the last group's store of o is under way no more
     CHAINS 40, 2048                                        ; y
     ADDUP 40
     ; o of the lane's token (s mod 4: bits 1 and 2 of L) and column (bit 3)

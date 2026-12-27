@@ -11,8 +11,8 @@ NumPy models of the threads' steps (aarch64/q35.s), each kernel's outputs bit fo
 
 --threads: aarch64/gxdnc.s, the same steps on the threads, in place of the kernels: DNTTEST is
 aarch64/dnttest.s linked with the engine's objects (ld -e dnt_test), under an emulator if this
-is no AArch64 machine. --roots: the square root and the quotient by it of dn.inc in NumPy, over 2^22 random values and
-the mantissas about the one that is mended.
+is no AArch64 machine. --roots: the square root and the quotient by it of dn.inc in NumPy, for all
+mantissas, some two million values of any size and the ends of the binades (a minute).
 """
 
 import argparse
@@ -71,32 +71,37 @@ def gated_norm(o, z, w, eps, sig):
     return vd.fmul(vd.fmul(vd.fmul(o, r[..., None]), w), g)
 
 
-def roots(n=1 << 22):
-    """SQINV of dn.inc against fsqrt and fdiv."""
-    fm, fails = ve.fma32, 0
-    x = np.random.default_rng(1).integers(0x35000000, 0x60000000, n).astype(np.uint32)
+def roots():
+    """SQINV of dn.inc against fsqrt and fdiv: every mantissa with both parities of the exponent, then any values and the ends of every binade."""
     near = np.arange(-64, 64)
-    x = np.concatenate([x] + [(near + (e << 23)).astype(np.uint32) for e in range(108, 190)]).view(f32)
+    parts = [np.arange(a, a + (1 << 21), dtype=np.uint32) for a in range(127 << 23, 129 << 23, 1 << 21)]
+    parts.append(np.concatenate([np.random.default_rng(1).integers(0x35000000, 0x60000000, 1 << 21).astype(np.uint32)] + [(near + (e << 23)).astype(np.uint32) for e in range(108, 190)]))
+    fails = 0
     for one, c in ((1, f32(1)), (0, QSCALE)):
-        full = lambda v: np.full(x.shape, v, f32)
-        y = (0x5F3759DF - (x.view(np.uint32) >> 1)).astype(np.uint32).view(f32)
-        g, h = vd.fmul(x, y), vd.fmul(y, f32(0.5))
-        for _ in range(3):
-            r = fm(-g, h, full(0.5))
-            g, h = fm(g, r, g), fm(h, r, h)
-        s = fm(fm(-g, g, x), h, g)
-        z = h + h
-        z = fm(z, fm(-s, z, full(1)), z)
-        if one:
-            q = fm(fm(-s, z, full(1)), z, z)
-            q = np.where((s.view(np.uint32) << 9).astype(np.uint32) == 0xFFFFFE00, (q.view(np.uint32) + 1).view(f32), q)
-        else:
-            q = vd.fmul(z, c)
-            q = fm(fm(-s, q, full(c)), z, q)
-        bad = int(np.sum(s != np.sqrt(x))), int(np.sum(q != c / np.sqrt(x)))
+        bad = np.sum([sqinv(x.view(f32), one, c) for x in parts], 0)
         fails += sum(bad)
-        print(f'roots: c = {float(c):.4f}: {bad[0]} roots and {bad[1]} quotients of {x.size} differ')
+        print(f'roots: c = {float(c):.4f}: {bad[0]} roots and {bad[1]} quotients of {sum(x.size for x in parts)} differ')
     return fails
+
+
+def sqinv(x, one, c):
+    """-> how many roots and quotients are not the correctly rounded ones"""
+    fm, full = ve.fma32, lambda v: np.full(x.shape, v, f32)
+    y = (0x5F3759DF - (x.view(np.uint32) >> 1)).astype(np.uint32).view(f32)
+    g, h = vd.fmul(x, y), vd.fmul(y, f32(0.5))
+    for _ in range(3):
+        r = fm(-g, h, full(0.5))
+        g, h = fm(g, r, g), fm(h, r, h)
+    s = fm(fm(-g, g, x), h, g)
+    z = h + h
+    z = fm(z, fm(-s, z, full(1)), z)
+    if one:
+        q = fm(fm(-s, z, full(1)), z, z)
+        q = np.where((s.view(np.uint32) << 9).astype(np.uint32) == 0xFFFFFE00, (q.view(np.uint32) + 1).view(f32), q)
+    else:
+        q = vd.fmul(z, c)
+        q = fm(fm(-s, q, full(c)), z, q)
+    return int(np.sum(s != np.sqrt(x))), int(np.sum(q != c / np.sqrt(x)))
 
 
 def assemble(name, defines=None):

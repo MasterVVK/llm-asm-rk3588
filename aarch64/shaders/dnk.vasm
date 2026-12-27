@@ -5,7 +5,7 @@
 ; in place, then the products of k_i with k_j (i < j) and q_j (i <= j), and from them and the
 ; gates the numbers that dnh4 takes for the key head's two value heads (its u4).
 ; The sums over the 128 rows: lane L does rows 8 L .. 8 L + 7 in turn from +0, then L + 8's to
-; L's, L + 4's, L + 2's, L + 1's (dnb_sum16 of the threads).
+; L's, L + 4's, L + 2's, L + 1's (dnt_dot of the threads).
 ;
 ; Launch:
 ;   SPD   .regs 64, flush-to-zero mode 0 (word 0 = 0x00000018), preload r60 (word 1 = 0x1000)
