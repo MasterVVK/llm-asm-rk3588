@@ -824,7 +824,16 @@ gn_submit:
 // job that the GPU does not end in GN_LIMIT_S: nobody knows what it still writes: the
 // end of the process (as gd_await). That the driver has told of an error (gpu_dead) is
 // not the end of a job: after a fault the group goes on with those behind it, and of
-// one that it ends it tells before the GPU has stopped. x0-x18 may change.
+// one that it ends it tells before the GPU has stopped. Nor is an error in a job's
+// sync object: the driver only acknowledges a fault (mali_kbase_csf.c: handle_fault_
+// event), it stops and flushes nothing, and what the stream leaves out while it is in
+// error (the job's own flush) is the firmware's: lines of dnn's may still be in the
+// GPU's L2, to reach the NPU's input later. So after such a job one more goes behind
+// all that the GPU has (gn_bar_go): nothing but a wait for the scoreboard, the flush
+// and a sync object, after the error's barrier. Only when that ends, without an error,
+// do the jobs from gn_bad on count as done: until then no pass goes on to its slot's
+// shared buffer. It is looked at as a job is: one that does not end in GN_LIMIT_S, or
+// ends with an error, is the end of the process (gn_dead). x0-x18 may change.
 gn_look:
         ADR_L   x9, gn_njob
         ldp     x10, x11, [x9]                  // (gn_ndone: the caller's)
@@ -851,8 +860,15 @@ gn_look:
         b.hs    8f
         ret
 3:      lsr     x17, x17, #32
-        cbnz    x17, 4f
-        cbnz    x12, 5f                         // (made from what a bad one left)
+        cbz     x17, 32f
+        ADR_L   x16, gn_bar                     // an error: that the job has ended does
+        ldr     x17, [x16]                      // not say that the GPU has written all
+        cmp     x17, x13                        // of it (gn_need); in the job behind
+        b.eq    gn_dead                         // them all: nothing says so any more
+        mov     x17, #1
+        str     x17, [x16, #8]
+        b       4f
+32:     cbnz    x12, 5f                         // (made from what a bad one left)
         str     x13, [x9, #8]
         b       5f
 4:      cbnz    x12, 5f
@@ -862,6 +878,11 @@ gn_look:
         str     x11, [x9, #24]
         b       1b
 7:      cbz     x12, 9f
+        ADR_L   x13, gn_bar                     // all that the GPU had is looked at. One of
+        ldp     x14, x15, [x13]                 // them ended with an error: the job behind
+        cmp     x15, #0                         // them first (it comes back to the caller,
+        ccmp    x14, #0, #0, ne                 // gn_ndone as it is), and when it is here
+        b.eq    gn_bar_go                       // (seen as they are) it has ended well
         str     x10, [x9, #8]
 9:      ret
 8:      ADR_L   x9, gn_late                     // late (x14: which): GN_LIMIT_S from the
@@ -878,6 +899,85 @@ gn_look:
         b.ls    gd_hang
 82:     stp     x11, x12, [x9, #8]
         b       gpu_drain
+
+// gn_bar_go: gn_look's, on the main thread: after a job that ended with an error, when
+// every job that the GPU had has been looked at: the job behind them all. Empty: the
+// wait for every scoreboard slot (what a job that failed may have left under way), the
+// GPU's caches cleaned and invalidated and the wait for that (gx_end), its sync object
+// with the error of what came before, the error's barrier. In the ring it follows
+// every accepted GN job. We rely on completion of the wait and flush before
+// the successful sync to exclude late GN writes from L2. This is job gn_njob + 1,
+// seen by gn_look as the others are; no pass waits for it by its number, all wait for
+// gn_ndone. Its times and sync object are those of the set of gn_bad: that pass is put
+// aside until this ends, and no GN job is handed in any more. The GPU's thread may be in
+// gpu.s meanwhile: gx_begin .. gx_end (gx_lock). A job that the ring does not take
+// proves nothing: gn_dead.
+gn_bar_go:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        bl      gd_stop                         // (disable new work. An expert batch may already be in flight)
+        ADR_L   x9, gn_njob
+        ldr     x20, [x9]
+        add     x20, x20, #1                    // its number
+        ADR_L   x19, gn_jobs
+        and     x9, x20, #(GN_RING - 1)
+        add     x19, x19, x9, lsl #6
+        .if     GNJ_SZ != 64 || GN_RING < GN_SETS + 1
+        .error  "gn_bar_go: the jobs"
+        .endif
+        stp     xzr, xzr, [x19]
+        stp     xzr, xzr, [x19, #16]
+        stp     xzr, xzr, [x19, #32]
+        stp     xzr, xzr, [x19, #48]
+        GN_AT   x9, gn_bad                      // the set of the first that failed
+        ADR_L   x10, gn_jobs
+        and     x9, x9, #(GN_RING - 1)
+        add     x10, x10, x9, lsl #6
+        ldr     x9, [x10, #GNJ_SET]
+        GN_AT   x10, gn_mem
+        sub     x9, x9, x10
+        ldr     x10, =GN_SET
+        udiv    x21, x9, x10
+        ADR_L   x9, gpu_st
+        ldr     x9, [x9, #GS_EVT_CPU]
+        add     x0, x9, #GN_STAMP
+        add     x0, x0, x21, lsl #6
+        bl      gx_begin
+        bl      gpu_cs_wait_all
+        mov     x9, #GN_SYNC
+        add     x9, x9, x21, lsl #6
+        ADR_L   x10, gpu_sync_at
+        str     x9, [x10]
+        bl      gx_end
+        cbz     x2, gn_dead
+        ADR_L   x9, gpu_st
+        ldr     x9, [x9, #GS_EVT_CPU]
+        add     x1, x9, #GN_SYNC
+        add     x1, x1, x21, lsl #6
+        stp     x0, x1, [x19, #GNJ_SEQ]
+        mrs     x9, cntfrq_el0                  // (GN_LATE_S, as gn_submit)
+        mrs     x10, cntvct_el0
+        add     x9, x9, x10
+        str     x9, [x19, #GNJ_END]
+        ADR_L   x9, gn_bar
+        str     x20, [x9]
+        ADR_L   x9, gn_njob
+        str     x20, [x9]
+        ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+        .ltorg
+
+// gn_dead: nothing can say any more that the GPU has stopped writing to the buffers it
+// uses for DeltaNet: a message and the end of the process (as gd_hang), before a
+// pass goes on with one of them. The kernel ends the group and takes the GPU's
+// mappings away when the process is gone; no call of the driver here, none of them
+// tells whether it did (mali_kbase_csf.c: kbase_csf_queue_group_terminate is void).
+gn_dead:
+        ADR_L   x0, gnm_dead
+        b       hw_end                          // (npu.s)
 
 // void gn_wait(uint64 job x0): until the job is done, 0: until the pass's turn comes:
 // other passes in flight go on (fl_gwait), or here
@@ -1109,6 +1209,9 @@ gnn_h:  .asciz  "dnh4"
 gnn_n:  .asciz  "dnn"
 gnn_s:  .asciz  "dnn_silu"
 gnm_fail: .asciz "gpu-direct: a job of DeltaNet's failed: from now on it stays on the threads\n"
+gnm_dead:
+        .ascii  "gpu-direct: the GPU does not confirm that DeltaNet's jobs have ended: "
+        .asciz  "the engine ends\n"
 gnm_rep: .asciz "gpu-direct: DeltaNet of "
 gnm_rep2: .asciz " passes, the GPU at it "
 gnm_rep3: .asciz " ms\n"
@@ -1143,3 +1246,6 @@ gn_lay: .skip   8                               // in the layer
 gn_arg: .skip   8                               // for the items: the job, a state
 gn_failed: .skip 8
 gn_cnt: .skip   16                              // jobs, their ticks
+gn_bar: .skip   8                               // the job behind all after a failure (0:
+gn_need: .skip  8                               // none); 1: a job ended with an error (in
+                                                // this order: gn_look)
