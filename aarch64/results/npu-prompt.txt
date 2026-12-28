@@ -986,3 +986,39 @@
 # better than a second tile up to about 190 tokens. npu_kind_cost estimates the
 # time that the driver gives for a job, 10 to 90 us less than these, from the
 # bytes, the products and the tasks: 7% rms off, 22% at most.
+
+# 19. A prompt's attention of Qwen4-35B-A3B on the NPU, --npu-att (December 28).
+# Its ten attention layers (16 heads of 256, two groups of keys and values)
+# attend to all rows up to 2048 (past them QSA chooses). nattn.s makes the
+# scores and the sums of a pass there: q K^T with f32 outputs, the softmax by
+# the threads, P V with f32 outputs, 128 tokens a job, two jobs in turn, 62 MiB
+# of buffers. A pass of n tokens after a rows is taken if n (2a + n) >= 65536.
+# The module alone on the board, random rows, medians of three, ms a layer for
+# a whole prompt in passes of 256 (the sum of its passes):
+#   tokens        512    768   1024   2048
+#   threads      21.6   42.1   67.9  226.5
+#   NPU           6.9   12.3   18.9   61.5
+# Of the 61.5: softmax 29.4, outputs 15.8, queries 7.1, waiting for the scores
+# 3.4, keys and values 2.8, cache lines 1.6, lists 1.1.
+# The two ways differ by at most 7.0e-4 of the rows' rms. Against float64 over
+# the same f32 queries the NPU's error is 5.5e-4, the threads' 4.4e-4.
+#
+# In the engine as it serves (--wave auto from 512 tokens, the GPU, the memory's
+# own governor), the SoC at 66 C or below before each question, s until the
+# first token, medians of six:
+#   tokens        886   1100   2048
+#   threads     6.199  7.564 14.128
+#   NPU         5.953  7.163 12.456
+# and by the medians of long questions of chats, each asked both ways, in two
+# windows of 45 chats:
+#   1100-1399 tokens   (10)   8.80  8.28   -5.8%    (15)   8.93  8.36   -7.2%
+#   1400-1699 tokens   (19)  10.50  9.60   -8.0%    (13)  10.60  9.66   -8.4%
+#   1700-2048 tokens   (16)  12.76 11.54  -10.3%    (17)  12.68 11.45   -9.8%
+# On the NPU went 80 to 100% of these questions' tokens: the first pass has too
+# few rows before it. The hottest place was at 88.6 C, without --npu-att at the
+# same.
+# KL from the exact calculation over the 42,148 tokens of the 90 answers: 0.0216
+# without, 0.0215 with it, the difference -0.00009 +- 0.00037 (standard error
+# over the chats); the same most likely token in 96.86 and 96.83% of the places.
+# The rule set before: at most +0.0010, its error at most 0.0005, their sum with
+# 1.645 errors at most +0.0015.

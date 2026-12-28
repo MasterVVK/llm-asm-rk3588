@@ -965,6 +965,20 @@ That is with the bound at 1,000. With `--wave-from 512`, prompts of 512, 556, 72
 
 What is left is mostly the threads' own work: at 2,048 tokens the norms and the means of the four streams and the attention take about half of the time, while the GPU has nothing to do for about a third of it.
 
+### A prompt's attention on the NPU (`--npu-att`)
+
+Ten of Qwen4's 40 layers are attention, and up to 2,048 rows it takes all of them. The threads made it, in half precision (`--kv f16`), and measured alone that is 226 ms a layer for a prompt of 2,048 tokens. With `--npu-att` beside `--npu` the NPU makes the scores and the sums over the values, with outputs in fp32; the threads make the softmax between the two and prepare the rows (`nattn.s`). A layer then takes 61 ms, also alone. Passes with few rows before them stay on the threads, as does everything past 2,048 rows, where QSA chooses. It takes 62 MiB more of the NPU's memory.
+
+Whole questions, in seconds until the first token, medians of six, no clock raised (`results/npu-prompt.txt` §19):
+
+| Tokens | attention by the threads | `--npu-att` | |
+|---:|---:|---:|---:|
+| 886 | 6.20 | 5.95 | −4% |
+| 1100 | 7.56 | 7.16 | −5% |
+| 2048 | 14.13 | 12.46 | −12% |
+
+**The logits are not the same bits**, since the NPU takes its operands in fp16. Over 90 chats with questions of 1,100 to 2,048 tokens no difference in accuracy was found: the KL from the exact calculation is 0.0215 instead of 0.0216 (the difference is −0.0001 ± 0.0004), with the same most likely token in 96.83% of the places instead of 96.86%. Single words of an answer can differ.
+
 ## Build and run
 
 ```bash
