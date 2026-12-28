@@ -1,7 +1,7 @@
 // ============================================================================
 // tokenizer.s — added tokens, pre-tokenizer split and BPE over the pre-built
 // merge table + chat templates + token output (AArch64 port of
-// shared/tokenizer.asm, same algorithm and the same Unicode class table)
+// llm.asm's shared/tokenizer.asm, same algorithm and the same Unicode class table)
 // ============================================================================
         .include "constants.s"
 

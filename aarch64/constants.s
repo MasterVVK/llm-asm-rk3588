@@ -1,6 +1,6 @@
 // ============================================================================
 // constants.s — AArch64 Linux port: syscalls, .asmbin layout, runtime context
-// GNU as syntax, zero libc. Mirrors shared/constants.inc of the x86-64 build.
+// GNU as syntax, zero libc. Mirrors llm.asm's shared/constants.inc of the x86-64 build.
 // ============================================================================
 
         .arch   armv8.2-a+dotprod+fp16

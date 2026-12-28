@@ -5,7 +5,7 @@
   run ENGINE MODEL EXPECTED.json [engine options]
                                     ENGINE -m MODEL --raw --tokenize -p TEXT must
                                     print the expected IDs for every text
-  classes                           shared/unicode_table.inc against the classes
+  classes                           aarch64/unicode_table.s against the classes
                                     of the Hugging Face pre-tokenizer, every code point
 
 expect and classes need the tokenizers package; run needs only Python. The
@@ -30,7 +30,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 def corpus():
     texts = []
-    for pattern in ('**/*.md', 'aarch64/*.s', 'shared/*.asm', 'scripts/*.py', 'tests/*.py'):
+    for pattern in ('**/*.md', 'aarch64/*.s', 'scripts/*.py', 'tests/*.py'):
         for path in sorted(glob.glob(os.path.join(ROOT, pattern), recursive=True)):
             if 'unicode_table' in path:
                 continue
@@ -101,7 +101,7 @@ def classes():
     from tokenizers import pre_tokenizers, Regex
     pattern = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
     split = pre_tokenizers.Split(Regex(pattern), behavior='isolated')
-    with open(os.path.join(ROOT, 'shared', 'unicode_table.inc')) as f:
+    with open(os.path.join(ROOT, 'aarch64', 'unicode_table.s')) as f:
         block = f.read().split('\nuc_ranges:\n')[1].split(':')[0]
         table = [int(v, 16) for v in re.findall(r'0x([0-9A-F]{8})', block)]
     mine = bytearray(0x110000)

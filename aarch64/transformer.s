@@ -1,6 +1,6 @@
 // ============================================================================
 // transformer.s — model loader + Qwen3 / LFM2-700M forward pass (AArch64 port)
-// Same structure as shared/transformer.asm: fused QKV and gate+up matmuls,
+// Same structure as llm.asm's shared/transformer.asm: fused QKV and gate+up matmuls,
 // per-head QK-norm, split-half RoPE, head-major KV cache, parallel GQA.
 // Supported: .asmbin v2 (fp16 block scales), v4 (v2 with Q4_0 / Q4_K
 // projections and a Q4_0 embedding, matmulq4.s) and the fixed ALF2 layout of LiquidAI/LFM2-700M,
@@ -748,7 +748,7 @@ ovl_map:
 // (HDR_FLAG_TIED_EMB, offset 112 = 0), else (Qwen3-8B) the offset 112 of a
 // Q8_0 [vocab, dim] LM head with the embedding's row layout, 64-byte aligned
 // and inside the file (the embedding is then Q8_0). Refused: anything else
-// and K > Q8_MAX_K. w0 = 0 if valid (shared/transformer.asm has the same
+// and K > Q8_MAX_K. w0 = 0 if valid (llm.asm's shared/transformer.asm has the same
 // function).
 layer_layout:
         ADR_L   x8, g_ctx

@@ -1,6 +1,6 @@
 // ============================================================================
 // math.s — NEON math primitives for the AArch64 port (zero libm)
-// Same algorithms as shared/math.asm (Cody-Waite + Taylor), with fused
+// Same algorithms as llm.asm's shared/math.asm (Cody-Waite + Taylor), with fused
 // multiply-add like the upstream AVX2+FMA build.
 //
 // Register convention inside this port: every SIMD register is caller-saved.

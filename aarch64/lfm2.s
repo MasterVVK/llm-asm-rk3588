@@ -1,7 +1,7 @@
 // ============================================================================
 // lfm2.s — LiquidAI/LFM2-700M support of the AArch64 port: the ALF2 layout
-// check and the short convolution step (ports of shared/lfm2_layout.asm and
-// shared/lfm2_shortconv.asm, same checks and the same formula).
+// check and the short convolution step (ports of llm.asm's shared/lfm2_layout.asm and
+// llm.asm's shared/lfm2_shortconv.asm, same checks and the same formula).
 // ============================================================================
         .include "constants.s"
 

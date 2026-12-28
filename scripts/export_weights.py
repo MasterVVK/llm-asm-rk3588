@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Export Qwen3-0.6B (BF16 safetensors + tokenizer.json) into a compact,
-64-byte aligned, directly mmap-able .asmbin file for pure x86-64 asm-llm.
+64-byte aligned, directly mmap-able .asmbin file for asm-llm.
 
 Weight format: Per-row split Q8_0 (block size = 32, symmetric int8 in [-127, 127]):
   Each row of K elements (K multiple of 32) is stored as:
@@ -9,7 +9,7 @@ Weight format: Per-row split Q8_0 (block size = 32, symmetric int8 in [-127, 127
       For Qwen3-0.6B (K in {1024, 2048, 3072}), row strides are {1088, 2176, 3264} B.
     - v1 (--scale-dtype fp32):          [K int8 weights][K/32 * 4B fp32 scales]
       For Qwen3-0.6B (K in {1024, 2048, 3072}), row strides are {1152, 2304, 3456} B.
-  Every row stride is an exact multiple of 64 bytes, ensuring 32-byte aligned AVX2 loads.
+  Every row stride is an exact multiple of 64 bytes, so that vector loads are aligned.
 
 Q4_0 / Q4_K (--quant q4_0 | q4_k, .asmbin v4, FP16 scales only): the format of
 upstream alesha-pro/llm.asm (export_weights.py, MIT), byte for byte, so files
@@ -192,7 +192,7 @@ def quantize_matrix_q8_0_row_split(w: np.ndarray, scale_dtype: str = "fp16") -> 
     return row_packed.tobytes()
 
 
-# The engine's tokenizer (shared/tokenizer.asm, aarch64/tokenizer.s) runs this
+# The engine's tokenizer (aarch64/tokenizer.s) runs this
 # pre-tokenizer pattern, with \p{N} for Qwen3 and \p{N}{1,3} for LFM2, and
 # takes these added tokens out of the text first; it would encode text of
 # another tokenizer.json differently from the Hugging Face tokenizer.

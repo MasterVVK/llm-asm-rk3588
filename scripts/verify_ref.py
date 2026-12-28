@@ -3,7 +3,7 @@
 Independent Python/NumPy reference implementation for .asmbin Qwen3-0.6B (Q8_0)
 plus verification harness against:
   1. Original PyTorch BF16/FP32 Qwen3-0.6B (--compare-pt)
-  2. Pure x86-64 assembly binary asm-llm (--compare-asm)
+  2. The assembly binary asm-llm (--compare-asm)
 """
 
 import argparse
@@ -195,7 +195,7 @@ class AsmBinModel:
         nb = K // 32
         wb = wq.reshape(M, nb, 32).astype(np.float32)
         xb = x.reshape(nb, 32).astype(np.float32)
-        # Per-block FP32 dot products scaled by Q8_0 block scales (matches AVX2 kernel)
+        # Per-block FP32 dot products scaled by Q8_0 block scales (as the kernels do)
         dots = np.einsum("mnb,nb->mn", wb, xb, optimize=True).astype(np.float32)
         return np.sum(dots * ws, axis=1, dtype=np.float32)
 
@@ -207,7 +207,7 @@ class AsmBinModel:
 
     @staticmethod
     def silu_mul(gate: np.ndarray, up: np.ndarray) -> np.ndarray:
-        # Overflow-free SiLU matching AVX2 implementation
+        # Overflow-free SiLU matching the engine's
         ax = np.abs(gate)
         e = np.exp(-ax).astype(np.float32)
         num = np.where(gate < 0, e, np.float32(1.0))
@@ -315,7 +315,7 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=64)
     ap.add_argument("--think", action="store_true")
     ap.add_argument("--ref-dir", "--compare-pt", dest="compare_pt", default=None, help="Path to HuggingFace Qwen3-0.6B directory for PyTorch FP32 check")
-    ap.add_argument("--compare-asm", default=None, help="Path to compiled build/asm-llm binary")
+    ap.add_argument("--compare-asm", default=None, help="Path to compiled build/asm-llm-arm64 binary")
     ap.add_argument("--threads", type=int, default=16)
     args = ap.parse_args()
 
@@ -420,7 +420,7 @@ def main():
             top10_ref = np.argsort(ref_logits)[-10:][::-1].tolist()
             exact_gen = asm_gen_ids == ref_gen
             match_cnt = sum(1 for a, b in zip(asm_gen_ids or [], ref_gen) if a == b)
-            print(f"\n[Pure x86-64 asm-llm vs Python .asmbin Q8_0 ref]")
+            print(f"\n[asm-llm vs Python .asmbin Q8_0 ref]")
             print(f"  prompt_tok_match : {asm_prompt_ids == prompt_ids}")
             print(f"  max_abs_diff     : {max_d:.7f}")
             print(f"  mean_abs_diff    : {mean_d:.7f}")
@@ -436,7 +436,7 @@ def main():
                     else:
                         break
                 p_match = sum(1 for a, b in zip(asm_gen_ids or [], pt_gen_clean) if a == b)
-                print(f"\n[Pure x86-64 asm-llm vs PyTorch FP32]")
+                print(f"\n[asm-llm vs PyTorch FP32]")
                 print(f"  max_abs_diff     : {p_max_d:.6f}")
                 print(f"  mean_abs_diff    : {p_mean_d:.6f}")
                 print(f"  cosine_similarity: {p_cos:.7f}")

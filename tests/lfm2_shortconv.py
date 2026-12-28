@@ -1,4 +1,4 @@
-"""Run against a NASM-assembled ELF shared object. Independent full-sequence oracle."""
+"""Run against aarch64/lfm2.s built as a shared object. Independent full-sequence oracle."""
 import ctypes as C
 import random
 import sys

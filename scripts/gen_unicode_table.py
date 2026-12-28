@@ -17,7 +17,7 @@ composes where its NFC composes it. Hangul is algorithmic in the engine.
   nfc_ccc:    first << 14 | (count - 1) << 8 | class, runs of one class
   nfc_decomp: cp << 36 | first << 18 | second (0 = singleton), sorted by cp
   nfc_comp:   indexes into nfc_decomp, sorted by first << 18 | second
-Output: shared/unicode_table.inc (NASM) and aarch64/unicode_table.s (GNU as).
+Output: aarch64/unicode_table.s.
 Needs the regex and tokenizers packages.
 """
 import os
@@ -109,10 +109,9 @@ def nfc_tables():
 
 
 def write_words(f, kind, label, values, per_row):
-    rows = [', '.join(('0x%016X' if kind in ('dq', '.quad') else '0x%08X' if kind in ('dd', '.word') else '%d') % v
+    rows = [', '.join(('0x%016X' if kind == '.quad' else '0x%08X' if kind == '.word' else '%d') % v
                       for v in values[i:i + per_row]) for i in range(0, len(values), per_row)]
-    pad = '    ' if kind.startswith('d') else '        '
-    f.write('%s:\n' % label + ''.join('%s%s %s\n' % (pad, kind, r) for r in rows))
+    f.write('%s:\n' % label + ''.join('        %s %s\n' % (kind, r) for r in rows))
 
 
 def main():
@@ -124,16 +123,7 @@ def main():
             'uc_ranges: classes of the tokenizer pre-split, 1 = \\p{L}, 2 = \\p{N}, 3 = \\s, else 0;',
             'entry = first << 14 | (count - 1) << 2 | class, sorted, no overlaps.',
             'nfc_ccc / nfc_decomp / nfc_comp: NFC data of the tokenizers library, see the script.')
-    rows = [', '.join('0x%08X' % v for v in table[i:i + 6]) for i in range(0, len(table), 6)]
     sizes = (len(table), len(ccc), len(decomp), len(comp))
-    with open(os.path.join(ROOT, 'shared', 'unicode_table.inc'), 'w') as f:
-        f.write(''.join('; %s\n' % h for h in head))
-        f.write('%%define UC_N_RANGES %d\n%%define NFC_N_CCC %d\n%%define NFC_N_DECOMP %d\n%%define NFC_N_COMP %d\n' % sizes)
-        f.write('align 8\n')
-        write_words(f, 'dq', 'nfc_decomp', decomp, 3)
-        write_words(f, 'dd', 'uc_ranges', table, 6)
-        write_words(f, 'dd', 'nfc_ccc', ccc, 6)
-        write_words(f, 'dw', 'nfc_comp', comp, 16)
     with open(os.path.join(ROOT, 'aarch64', 'unicode_table.s'), 'w') as f:
         f.write(''.join('// %s\n' % h for h in head))
         f.write('        .equ UC_N_RANGES, %d\n        .equ NFC_N_CCC, %d\n        .equ NFC_N_DECOMP, %d\n        .equ NFC_N_COMP, %d\n' % sizes)
