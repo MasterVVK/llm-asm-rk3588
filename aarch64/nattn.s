@@ -58,7 +58,7 @@
 
         .text
         .global na_opt, na_on, na_init, na_pass, na_report
-        .global na_s, na_b, na_zero, na_wait, na_use, na_put, na_go, na_q_item
+        .global na_s, na_b, na_zero, na_drain, na_wait, na_use, na_put, na_go, na_q_item
 
 // void na_init(void): after npu_init and qsa_init, with --npu-att: the buffers.
 // Without one of them, or for another model, the attention stays on the threads
@@ -83,15 +83,6 @@ na_init:
         mov     x13, #NA_D
         ccmp    x12, x13, #0, eq
         b.ne    8f
-        bl      nh_init                 // (with --npu-docs: its bytes, or 0)
-        ldr     x9, =NA_SIZE
-        cmp     x0, x9
-        csel    x0, x0, x9, hi
-        mov     x1, #NPU_MEM_PAGES
-        ADR_L   x2, na_b
-        mov     x3, #0
-        bl      npu_alloc
-        cbnz    x0, 8f
         mov     x0, #(4 * NA_JT * NPU_TASK_STRIDE)
         mov     x1, #NPU_MEM_UNCACHED
         ADR_L   x2, na_b + NB_SZ
@@ -101,6 +92,16 @@ na_init:
         mov     x0, #(4 * NA_JT * 40 + 64)
         mov     x1, #NPU_MEM_KMAP
         ADR_L   x2, na_b + 2 * NB_SZ
+        mov     x3, #0
+        bl      npu_alloc
+        cbnz    x0, 8f
+        // the large buffer last: a failure before it keeps none of its size
+        bl      nh_init                 // (with --npu-docs: its bytes, or 0)
+        ldr     x9, =NA_SIZE
+        cmp     x0, x9
+        csel    x0, x0, x9, hi
+        mov     x1, #NPU_MEM_PAGES
+        ADR_L   x2, na_b
         mov     x3, #0
         bl      npu_alloc
         cbnz    x0, 8f
@@ -177,7 +178,7 @@ na_pass:
 2:      and     x24, x23, #1            // x24 = its slot
         lsl     x0, x24, #1
         bl      na_wait
-        cbnz    x0, 8f
+        cbnz    x0, 77f
         mov     x0, x24
         bl      na_use
         ADR_L   x9, npa_cur             // its scores out of the caches
@@ -215,13 +216,13 @@ na_pass:
 3:      cbz     x23, 4f                 // the outputs of the group before
         sub     x0, x23, #1
         bl      na_out
-        cbnz    x0, 8f
+        cbnz    x0, 77f
 4:      add     x23, x23, #1
         cmp     x23, x21
         b.lo    2b
         sub     x0, x23, #1
         bl      na_out
-        cbnz    x0, 8f
+        cbnz    x0, 77f
         MPROF   37
         ADR_L   x9, na_cnt
         ldp     x10, x11, [x9]
@@ -232,6 +233,7 @@ na_pass:
         b       9f
 7:      bl      nh_pass                 // past the budget: nahot.s
         b       9f
+77:     bl      na_drain                // a job failed: the others end first
 8:      mov     x0, #0
 9:      ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
@@ -363,6 +365,13 @@ na_wait_n:                              // the job of number w0
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #32
         ret
+
+// void na_drain(): the jobs kicked so far done, whatever became of them: a pass
+// that gives up leaves none that a later one could write under
+na_drain:
+        ADR_L   x9, npu_hgen
+        ldr     w0, [x9]
+        b       na_wait_n
 
 // na_kv_item(item x0): 64 positions of a kv head (item = kv head * chunks +
 // chunk): their rows of the layer's cache into K's planes, a line of 4 positions

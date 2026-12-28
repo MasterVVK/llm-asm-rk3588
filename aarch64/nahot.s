@@ -279,7 +279,8 @@ nh_pass:
         str     x12, [x9, #16]
         mov     x19, #1
         b       61f
-6:      mov     x19, #0
+6:      bl      na_drain                // (as na_pass does)
+        mov     x19, #0
 61:     ldp     x9, x10, [x28, #NHS_OLD]
         ADR_L   x11, qsa_gbm
         str     x9, [x11]
