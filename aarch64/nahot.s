@@ -87,6 +87,7 @@ nh_init:
         ADR_L   x9, qsa_bw
         ldr     x9, [x9]
         lsl     x19, x9, #11            // NH_N rows of block bits
+        add     x19, x19, #64           // (the last one is read by whole lines)
         .if     NH_N != 256
         .error  "nh_init: NH_N"
         .endif
@@ -383,7 +384,7 @@ nh_cnt_item:
 // uint64 nh_choose(void) -> x0 = 1: the hot blocks: those before the pass that at
 // least n / NH_PART of its tokens want, or more of them, if NH_R rows do not hold
 // them all; whole words of 16. Their first rows into qsa_bl, their bits into
-// nh_hb, NHS_HW, NHS_R. 0: too few. Leaf.
+// nh_hb, NHS_HW, NHS_R. 0: too few, or too many that all tokens want. Leaf.
 nh_choose:
         ADR_L   x9, nh_st
         ldr     x10, [x9, #NHS_LIM]     // x10 = blocks to look at
@@ -418,8 +419,7 @@ nh_choose:
         add     x11, x11, #1
         cmp     x11, #255
         b.ls    1b
-        mov     x11, #255
-        mov     x15, #(NH_R / 4)
+        b       9f                      // (a budget of far more than 2048 rows)
 3:      and     x15, x15, #~15
         cmp     x15, #(NH_LEAST / 4)
         b.lo    9f
