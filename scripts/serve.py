@@ -619,9 +619,11 @@ class Engine:
                     full = full and len(self.beside) >= full
                     if client and has_left(client):
                         raise ClientLeft()
+            part = self.a_part()
             while self.cool_to and not typed:
                 if client and has_left(client):
                     raise ClientLeft()
+                part = self.a_part()    # (before the look at the heat: the others may leave meanwhile, and alone it is larger)
                 if self.leaving or not self.hot() or time.monotonic() - t0 >= COOL_S or self.breathe(client):
                     break
                 time.sleep(0.2)
@@ -632,7 +634,7 @@ class Engine:
             turn.go = go = Going(Talk(text if chat else "", marks, who))
             with contextlib.closing(self.run(data, max_tokens, flags | (KEEP | TALK if marks else 0), draw, client,
                                              go, self.documents.path(doc["id"]) if doc else None,
-                                             yields=bool(typed), most=self.a_part() if further else 0)) as events:
+                                             yields=bool(typed), most=part if further else 0)) as events:
                 for ev in events:
                     if ev[:2] == ("error", 4) and marks:                # (the engine has that chat no more)
                         with self.count:
