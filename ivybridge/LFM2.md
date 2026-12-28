@@ -1,6 +1,6 @@
 # LFM2-700M on Ivy Bridge
 
-This branch runs the original LiquidAI/LFM2-700M checkpoint in the static Linux executable and the Multiboot guest. The Qwen ASML reader remains available. The new ALF2 reader is specific to this model: 16 blocks (six grouped-query attention, ten gated depthwise convolutions), 1,536 hidden dimensions and tied embeddings. Each convolution retains two steps of state per channel. This is not generic support for the LFM family. The [AArch64 port](../aarch64/README.md#lfm2-700m) runs the same file.
+This branch runs the original LiquidAI/LFM2-700M checkpoint in the static Linux executable (and in the bootable OS, which is not in this repository: [the llm.asm fork](https://github.com/MasterVVK/llm.asm/tree/ports) has it). The Qwen ASML reader remains available. The new ALF2 reader is specific to this model: 16 blocks (six grouped-query attention, ten gated depthwise convolutions), 1,536 hidden dimensions and tied embeddings. Each convolution retains two steps of state per channel. This is not generic support for the LFM family. The [AArch64 port](../aarch64/README.md#lfm2-700m) runs the same file.
 
 ## Build and run
 
@@ -8,10 +8,8 @@ Start with the original BF16 model.safetensors, tokenizer.json and config.json f
 
 ```sh
 python3 scripts/export_lfm2.py --model-dir /path/to/checkpoint --out models/lfm2-q8.bin
-make inference os
+make inference
 build/asm-llm -m models/lfm2-q8.bin --chat -c 4096 -t 4 -n 32
-# On a KVM host with AVX and F16C:
-make os-run MODEL=models/lfm2-q8.bin RAM=2G SMP=4 CMDLINE='ctx=4096 max_tokens=32'
 ```
 
 The default export is 798,229,440 bytes for the pinned model. Matrices are row-split Q8 with FP16 scales; norms and the convolution taps are FP32. The export supports 1–4,096 context slots. That is an allocation limit, **not** a measured useful retrieval length. Chat supports user/assistant turns and reset. It does not expose the publisher’s full tool or system-message API. The tokenizer takes the added tokens and the pre-tokenizer pattern of the pinned `tokenizer.json` into account and gives the IDs of the Hugging Face tokenizer on every text of the `tests/tokenizer_check.py` corpus ([Tokenizer](README.md#tokenizer)).
@@ -29,7 +27,7 @@ Linux CLI on the Xeon E5-2696 v2 host of the [main results](README.md#results), 
 | 8 | 144.5 | 110.3 ± 7.9 | 154.1 | 113.1 | 45.9 | 37.4 |
 | 16 | 252.6 | 209.7 ± 21 | 272.0 | 195.6 ± 20 | 49.1 | 39.2 |
 
-Token by token, prefill ran at 50–55 tok/s at 8–16 threads. The bootable guest processes the prompt in the same passes (`batch=` on its command line; [batched prefill](README.md#batched-prefill)).
+Token by token, prefill ran at 50–55 tok/s at 8–16 threads.
 
 ## Reproduce the checks
 

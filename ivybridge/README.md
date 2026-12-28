@@ -4,13 +4,13 @@
 
 A port of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (upstream commit `48feccb`) to x86-64 CPUs without AVX2 and FMA. It needs only AVX and F16C, so it runs on Intel Ivy Bridge (2012) and newer, including the Xeon E5 v2 servers that are still common in homelabs and Proxmox clusters. Upstream then required AVX2 + FMA (Haswell or newer) and on these machines stopped with `Illegal instruction` (Linux) or `[FATAL] CPU lacks AVX2+FMA` (bare-metal OS); since 29 November 2026 it has its own AVX1 build, see [Upstream's AVX1 build](#upstreams-avx1-build).
 
-Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 68,280 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 75,288 bytes). Both also run 4-bit Q4_0 and Q4_K weights, which upstream has only for AVX2 ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)).
+Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 68,280 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 75,288 bytes). Both also run 4-bit Q4_0 and Q4_K weights, which upstream has only for AVX2 ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)). The OS is not in this repository: its sources, its tools and its measurements are in the [`ports` branch of the llm.asm fork](https://github.com/MasterVVK/llm.asm/tree/ports) that this project grew out of, and the checks of it named below were made there.
 
 ## What changed
 
 - `shared/matmul.asm`: the INT8×INT8 kernel (`FAST_Q8=1`) runs on 128-bit integer SIMD (`vpsignb`, `vpmaddubsw`, `vpmaddwd`). Each 32-byte block is processed as two 16-byte halves whose int32 sums are added exactly before a single conversion to float. |x| of the activation vector is computed once per matmul instead of once per weight row. FMA is replaced by `vmulps` + `vaddps`. The int32→int8 packing and the embedding dequantization work on 128-bit halves.
 - `shared/math.asm`: FMA is replaced by multiply + add (`MADD213SD` / `MADD213PS` macros), 2^k in `expf` is built on 128-bit halves, `argmax` keeps indices as floats, and `vbroadcastss` from a register is replaced by the `BCAST_SS` macro.
-- `02-baremetal-os/boot.asm`, `kernel.asm`: the CPUID check requires XSAVE + AVX + F16C; banner and error text are updated.
+- `boot.asm`, `kernel.asm` of the OS ([in the fork](https://github.com/MasterVVK/llm.asm/tree/ports/02-baremetal-os)): the CPUID check requires XSAVE + AVX + F16C; banner and error text are updated.
 - `FAST_Q8=0` (FP32 activations) is not ported; building it stops with `%error`.
 - Checked with a disassembler: neither binary contains a single AVX2 or FMA instruction, and there are no legacy (non-VEX) SSE instructions, so there are no AVX–SSE transition penalties.
 
@@ -46,8 +46,6 @@ The current build against llama.cpp b12810 on the same guest at a quiet hour (De
 
 Decode and prefill both run at 1.2–1.6 times llama.cpp's speed. One thread decodes at either about 9.5 or about 11.3 tok/s from run to run, with every build of the port; the first table was taken in the faster state.
 
-Bare-metal OS in a diskless Proxmox VM on the same host (`results/proxmox-os-vm250.txt`): the kernel boots in 170–180 ms and the prompt appears 8 s after the VM starts. On the same prompt it decodes faster than the Linux build by 24% with 1 core, 12% with 4, 4% with 8 and 5% with 12 cores, reaching 55.4 tok/s at 12 cores.
-
 ## Batched prefill
 
 The prompt is processed in passes of 16 tokens (`--batch n`, default 16, at most 24; `--batch 1` = one token at a time), and unless `--batch` is given a last pass of up to 8 tokens joins the one before ([A short last pass](#a-short-last-pass)). The pass kernel is a 1 row × 2 token register tile: both tokens share |w| of each 32-byte block, and each token forms x·sign(w), so `vpmaddubsw(|w|, x·sign(w))` gives exactly the int16 sums of the single-token kernel. The float part runs in 256-bit registers, one token in each 128-bit half, with the same IEEE operations as the single-token kernel. The KV cache and the logits are bit-identical to token-by-token prefill at any batch size and thread count. Threads claim 16-row chunks through an atomic counter instead of fixed slices, which helps when vCPUs share physical cores.
@@ -70,8 +68,6 @@ Prefill, Qwen3-0.6B, tokens per second (5 runs; llama.cpp b12810, `llama-bench -
 Against the previous version in alternating runs (medians of 5), running these steps inside the matrix passes adds 5–22% on the 34-token prompt at 4–16 threads (16 threads: 205 → 249 tok/s) and 0.5–5% on the 227-token one (301 → 316 at 16 threads); one thread and Qwen3-1.7B / 4B stay within ±1.3%. The per-token steps in the pool added 5–16% at 8–16 threads before that, and batched attention 3–8% on the 227-token prompt. The first batched version (one row and one token at a time, fixed slices, 8 tokens per pass) reached 20 / 70 / 125–130 / 141–183 tok/s on the 227-token prompt at 1 / 4 / 8 / 16 threads.
 
 On the short prompt at 16 threads the port was then level with llama.cpp (249 vs 248 ± 19 tok/s); it is ahead since a short last pass joins the one before ([A short last pass](#a-short-last-pass)).
-
-The bootable OS runs the same passes (`batch=n` on the kernel command line, default 16 with a short last pass joined as under Linux; `batch=1` = token by token): its pool claims the items of a pass through the same atomic counter. In a KVM guest with 8 vCPUs on the same host, prefill of the 20–35-token prompts of `/bench` and of a two-turn chat went from 68–70 to 180–197 tok/s for Qwen3-0.6B and from 51 to 142–152 tok/s for LFM2-700M. The prompt and generated IDs are the same as token by token, also in the second turn, which continues the KV cache (`results/os-batched-prefill.txt`, `ivybridge/qemu_check.py`).
 
 ### A short last pass
 
@@ -480,12 +476,6 @@ The test corpus has 5,835 texts: paragraphs of this repository's documentation a
 
 For Qwen3, whose `tokenizer.json` normalizes with NFC, the text between added tokens is normalized first, as UAX #15 defines it: canonical decomposition (Hangul algorithmically), canonical order of the combining marks, canonical composition, in one pass that keeps one starter and its marks. The data is that of the tokenizers library, which is older than the Unicode 13 of Python: 59 marks from Unicode 10–13 are starters for it, and one decomposition (U+11938) is missing. `scripts/gen_unicode_table.py` takes it from the library itself (combining classes from how it orders marks, decompositions where they expand to its NFD, compositions where its NFC composes them): 19.7 KB in the binary, next to the 3.4 KB of classes. Text below U+00C0 skips the pass, since nothing there decomposes or combines; LFM2 has no normalizer.
 
-## The bootable OS at rest
-
-Upstream's OS kept every core busy while it waited: the worker cores looked for the next job in a `pause` loop, and the boot core polled COM1 and the PS/2 keyboard, so a guest with 8 vCPUs held 8 host cores at the prompt. Now a worker core that has had no job for 20 ms (`IDLE_SPIN_US`) counts itself in `tp_sleepers` and sleeps in `hlt`. The boot core reads that count after it publishes a job and, when it is not zero, sends one IPI to all other cores (`tp_wake_aps`). It waits for input the same way: it polls for 20 ms after the last key, then sleeps in `hlt` until COM1 or the keyboard raises its IRQ, which the I/O APIC now routes to it, or until a one-shot LAPIC timer fires after 50 ms. The 8259 PIC and the inputs of every I/O APIC but these two are masked, and any other vector that still comes only ends a `hlt` early; without an I/O APIC in the MADT the timer fires every millisecond instead, if it runs while the core is halted (ARAT), and otherwise the boot core polls as before. Within a request the jobs follow each other by microseconds and no core sleeps, so the IDs stay the same (`results/os-idle.txt`).
-
-In a KVM guest that itself runs in the KVM guest of the main results, QEMU took 100% of a host core per vCPU at the prompt, 800% with 8 vCPUs and 1600% with 16; now it takes 0.5–0.7% with 1, 8 or 16 vCPUs (19% with 8 when the timer alone wakes the boot core every millisecond). Commands typed over COM1 or the PS/2 keyboard are answered as fast as before, and decode keeps its speed. A request that comes after the cores fell asleep waits for them to wake: in this nested guest 8 ms with 8 vCPUs and 11 ms with 16, so prefill of the 25-token `/bench` prompt after a second at the prompt went from 194 to 183 tok/s and from 341 to 297; a build that keeps spinning for 2 s matched the old speed.
-
 ## Limitations
 
 - Prefill (see above) is faster than llama.cpp at 1–16 threads on a 227-token prompt (+32% at 16 threads) and on the 34-token prompt (277 vs 221 tok/s at 16 threads in one session, [A short last pass](#a-short-last-pass)).
@@ -496,7 +486,7 @@ In a KVM guest that itself runs in the KVM guest of the main results, QEMU took 
 ## Reproduce
 
 ```bash
-make inference os test-math          # needs nasm and binutils
+make inference test-math       # needs nasm and binutils
 python3 scripts/test_math.py build/test_math
 nasm -f elf64 -DFAST_Q8=1 -Ishared/ ivybridge/test_matmul_k.asm -o build/test_matmul_k.o
 ld --gc-sections -s -z noexecstack build/test_matmul_k.o build/syscalls.o build/matmul.o -o build/test_matmul_k
@@ -517,17 +507,6 @@ python3 tests/tokenizer_check.py expect /path/to/Qwen3-0.6B/tokenizer.json build
 python3 tests/tokenizer_check.py run build/asm-llm models/qwen3-0.6b-q8_0.asmbin build/tok-qwen3.json -t 1 -c 16
 ivybridge/bench.sh build/asm-llm models/qwen3-0.6b-q8_0.asmbin /path/to/llama-bench /path/to/Qwen3-0.6B-Q8_0.gguf "1 4 8 16" 3 out.csv
 ```
-
-Bootable ISO: `make os-iso MODEL=models/qwen3-0.6b-q8_0.asmbin` (needs `grub-pc-bin grub-efi-amd64-bin mtools xorriso`). A Proxmox VE VM without disk or network:
-
-```bash
-qm create 250 --name asm-llm-os --machine pc --bios seabios --cpu host --cores 8 \
-  --memory 2048 --balloon 0 --vga std --serial0 socket \
-  --sata0 local:iso/asm-llm-os.iso,media=cdrom --boot order=sata0 --ostype other --onboot 0
-qm start 250 && python3 ivybridge/serial_bench.py 250 3; qm stop 250
-```
-
-Attach the ISO as `sata0`. With `ide2`, as in the upstream instructions, GRUB needs about 64 s to read the 614 MiB model; with `sata0` it needs about 8 s. `serial_bench.py` runs on the Proxmox host: it waits for the `asm-llm>` prompt on the VM serial socket and runs `/bench`.
 
 ## License
 

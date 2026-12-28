@@ -4,13 +4,13 @@
 
 本项目将 [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm)（上游提交 `48feccb`）移植到不支持 AVX2 和 FMA 的 x86-64 处理器上。它只需要 AVX 和 F16C，因此可以在 Intel Ivy Bridge（2012 年）及更新的处理器上运行，包括至今仍常见于家庭实验室和 Proxmox 集群的至强 E5 v2 服务器。当时的上游版本要求 AVX2 + FMA（Haswell 或更新），在这些机器上会以 `Illegal instruction`（Linux）或 `[FATAL] CPU lacks AVX2+FMA`（裸机操作系统）退出；自 2026 年 11 月 29 日起，上游有了自己的 AVX1 构建，见[上游的 AVX1 构建](#上游的-avx1-构建)。
 
-上游的两个程序都已移植：Linux 推理引擎（`build/asm-llm`，68,280 字节）和可引导的裸机操作系统（`build/asm-llm-os.elf`，75,288 字节）。两者也都能运行 4 位的 Q4_0 和 Q4_K 权重，上游只为 AVX2 提供了对应内核（[Q4_0 与 Q4_K 权重](#q4_0-与-q4_k-权重)）。
+上游的两个程序都已移植：Linux 推理引擎（`build/asm-llm`，68,280 字节）和可引导的裸机操作系统（`build/asm-llm-os.elf`，75,288 字节）。两者也都能运行 4 位的 Q4_0 和 Q4_K 权重，上游只为 AVX2 提供了对应内核（[Q4_0 与 Q4_K 权重](#q4_0-与-q4_k-权重)）。该操作系统不在本仓库中：其源码、工具和测量结果位于本项目所源自的 [llm.asm 分支仓库的 `ports` 分支](https://github.com/MasterVVK/llm.asm/tree/ports)，下文提到的相关检查也是在那里进行的。
 
 ## 改动内容
 
 - `shared/matmul.asm`：INT8×INT8 内核（`FAST_Q8=1`）改用 128 位整数 SIMD 指令（`vpsignb`、`vpmaddubsw`、`vpmaddwd`）。每个 32 字节的块拆成两个 16 字节的半块处理，两半的 int32 和先精确相加，再一次性转换为浮点数。激活向量的 |x| 在每次矩阵乘法中只计算一次，而不是每一行权重都计算一次。FMA 改为 `vmulps` + `vaddps`。int32→int8 打包和嵌入反量化都在 128 位半块上完成。
 - `shared/math.asm`：FMA 改为乘法加加法（宏 `MADD213SD` / `MADD213PS`）；`expf` 中的 2^k 在 128 位半块上构造；`argmax` 以浮点数保存索引；以寄存器为源操作数的 `vbroadcastss` 由宏 `BCAST_SS` 代替。
-- `02-baremetal-os/boot.asm`、`kernel.asm`：CPUID 检查改为要求 XSAVE + AVX + F16C，并更新了启动横幅和错误信息。
+- 该操作系统的 `boot.asm`、`kernel.asm`（[位于分支仓库](https://github.com/MasterVVK/llm.asm/tree/ports/02-baremetal-os)）：CPUID 检查改为要求 XSAVE + AVX + F16C，并更新了启动横幅和错误信息。
 - `FAST_Q8=0`（FP32 激活）未移植，构建时会以 `%error` 停止。
 - 已用反汇编器检查：两个二进制文件中没有任何 AVX2 或 FMA 指令，也没有传统（非 VEX 编码）SSE 指令，因此不存在 AVX–SSE 切换惩罚。
 
@@ -46,8 +46,6 @@
 
 解码和预填充的速度都是 llama.cpp 的 1.2–1.6 倍。单线程解码在不同运行之间要么约 9.5、要么约 11.3 token/秒，移植的所有构建都是如此；第一个表格是在较快的状态下测得的。
 
-同一主机上无磁盘 Proxmox 虚拟机中的裸机操作系统（`results/proxmox-os-vm250.txt`）：内核启动耗时 170–180 毫秒，虚拟机启动 8 秒后出现提示符。在同一提示词下，其生成速度比 Linux 版本快：1 核快 24%，4 核快 12%，8 核快 4%，12 核快 5%；12 核时达到 55.4 token/秒。
-
 ## 批量预填充
 
 提示词按每批 16 个 token 处理（`--batch n`，默认 16，最多 24；`--batch 1` 为逐个 token）；未指定 `--batch` 时，最多 8 个 token 的最后一批并入前一批（[较短的最后一批](#较短的最后一批)）。每批使用“1 行 × 2 个 token”的寄存器分块内核：两个 token 共用每个 32 字节块的 |w|，每个 token 计算 x·sign(w)，因此 `vpmaddubsw(|w|, x·sign(w))` 得到的 int16 和与单 token 内核完全相同。浮点部分在 256 位寄存器中计算，每个 128 位半部分对应一个 token，所用的 IEEE 运算与单 token 内核相同。无论批大小和线程数如何，KV 缓存和 logits 都与逐 token 预填充逐位一致。线程通过原子计数器领取每块 16 行的任务，而不是使用预先划分的固定区间；当 vCPU 共用物理核心时，这样更快。
@@ -70,8 +68,6 @@
 与上一版交替运行对比（5 次的中位数），把这些步骤放进矩阵乘法批次内部后，34 个 token 的提示词在 4–16 线程提升 5–22%（16 线程从 205 提高到 249 token/秒），227 个 token 的提示词提升 0.5–5%（16 线程从 301 提高到 316）；单线程以及 Qwen3-1.7B / 4B 的差异在 ±1.3% 以内。在此之前，把逐 token 步骤交给线程池在 8–16 线程提升了 5–16%，批量注意力在 227 个 token 的提示词上提升了 3–8%。第一版批量预填充（每次处理一行和一个 token，线程使用固定区间，每批 8 个 token）在 227 个 token 的提示词上，1 / 4 / 8 / 16 线程分别为 20 / 70 / 125–130 / 141–183 token/秒。
 
 短提示词在 16 线程下，本移植版当时与 llama.cpp 持平（249 对 248 ± 19 token/秒）；自从较短的最后一批并入前一批以来，本移植版领先（[较短的最后一批](#较短的最后一批)）。
-
-可引导操作系统也使用相同的批次（内核命令行 `batch=n`，默认 16，并像 Linux 下一样把较短的最后一批并入前一批；`batch=1` 为逐 token）：它的线程池用同样的原子计数器分发批次中的任务。在同一主机上 8 个 vCPU 的 KVM 客户机中，`/bench` 和两轮对话的提示词（20–35 个 token）预填充速度提升：Qwen3-0.6B 从 68–70 提高到 180–197 token/秒，LFM2-700M 从 51 提高到 142–152 token/秒。提示词和生成的 token ID 与逐 token 处理完全相同，延续 KV 缓存的第二轮对话也是如此（`results/os-batched-prefill.txt`、`ivybridge/qemu_check.py`）。
 
 ### 较短的最后一批
 
@@ -480,12 +476,6 @@ Q4_K 的预填充现在比 llama.cpp 的 Q4_K_M 快 12–15%。Q4_0 提升较少
 
 Qwen3 的 `tokenizer.json` 使用 NFC 规范化，因此添加 token 之间的文本先按 UAX #15 规范化：规范分解（韩文音节按公式计算）、组合附加符号的规范排序、规范组合，一次扫描完成，扫描时只保留一个起始字符及其附加符号。所用数据与 tokenizers 库一致，而该库比 Python 的 Unicode 13 旧：Unicode 10–13 中的 59 个附加符号对它来说是起始字符，并且缺少一个分解（U+11938）。`scripts/gen_unicode_table.py` 直接从该库取得这些数据（组合类别取自它对附加符号的排序方式，分解取自展开结果与其 NFD 一致的条目，组合对取自其 NFC 能够组合的条目）：二进制中占 19.7 KB，另有 3.4 KB 的字符类别表。U+00C0 以下的文本跳过这一步，因为那里没有可分解或可组合的字符；LFM2 没有规范化步骤。
 
-## 可引导系统的空闲状态
-
-上游的操作系统在等待时让所有核心保持忙碌：工作核心在 `pause` 循环中查找下一个任务，引导核心轮询 COM1 和 PS/2 键盘，因此一个 8 vCPU 的客户机在提示符处会占用 8 个主机核心。现在，工作核心若 20 ms 没有任务（`IDLE_SPIN_US`），就把自己计入 `tp_sleepers` 并在 `hlt` 中休眠。引导核心发布任务后读取这个计数，若不为零，就向其他所有核心发送一个 IPI（`tp_wake_aps`）。它等待输入的方式相同：最后一次按键后轮询 20 ms，然后在 `hlt` 中休眠，直到 COM1 或键盘发出中断（现在由 I/O APIC 路由到引导核心），或 50 ms 后单次 LAPIC 定时器到期。8259 PIC 以及所有 I/O APIC 中除这两个之外的输入都被屏蔽，其他向量即使到来也只会让 `hlt` 提前结束；若 MADT 中没有 I/O APIC，则在核心停机时定时器仍在运行（ARAT）的情况下每毫秒触发一次，否则引导核心像以前一样轮询。在一次请求内部，任务之间只相隔几微秒，没有核心会休眠，因此 ID 不变（`results/os-idle.txt`）。
-
-在一个本身运行于主要测量所用 KVM 客户机中的 KVM 客户机里，QEMU 在提示符处原先每个 vCPU 占用一个主机核心的 100%：8 vCPU 时 800%，16 vCPU 时 1600%；现在在 1、8 和 16 vCPU 时只占 0.5–0.7%（若仅靠每毫秒一次的定时器唤醒引导核心，8 vCPU 时为 19%）。通过 COM1 或 PS/2 键盘输入的命令响应速度与之前相同，生成速度也不变。核心休眠之后到来的请求要等它们醒来：在这个嵌套客户机中，8 vCPU 时为 8 ms，16 vCPU 时为 11 ms，因此在提示符处停留一秒后，`/bench` 的 25 个 token 提示词的预填充速度从 194 降到 183 token/秒，从 341 降到 297；持续自旋 2 s 的版本速度与之前相同。
-
 ## 局限
 
 - 预填充（见上文）在 227 个 token 的提示词上，1–16 线程均快于 llama.cpp（16 线程时快 32%）；在 34 个 token 的提示词上也更快（同一次测量中 16 线程为 277 对 221 token/秒，[较短的最后一批](#较短的最后一批)）。
@@ -496,7 +486,7 @@ Qwen3 的 `tokenizer.json` 使用 NFC 规范化，因此添加 token 之间的�
 ## 复现
 
 ```bash
-make inference os test-math          # 需要 nasm 和 binutils
+make inference test-math       # 需要 nasm 和 binutils
 python3 scripts/test_math.py build/test_math
 nasm -f elf64 -DFAST_Q8=1 -Ishared/ ivybridge/test_matmul_k.asm -o build/test_matmul_k.o
 ld --gc-sections -s -z noexecstack build/test_matmul_k.o build/syscalls.o build/matmul.o -o build/test_matmul_k
@@ -517,17 +507,6 @@ python3 tests/tokenizer_check.py expect /path/to/Qwen3-0.6B/tokenizer.json build
 python3 tests/tokenizer_check.py run build/asm-llm models/qwen3-0.6b-q8_0.asmbin build/tok-qwen3.json -t 1 -c 16
 ivybridge/bench.sh build/asm-llm models/qwen3-0.6b-q8_0.asmbin /path/to/llama-bench /path/to/Qwen3-0.6B-Q8_0.gguf "1 4 8 16" 3 out.csv
 ```
-
-可引导 ISO：`make os-iso MODEL=models/qwen3-0.6b-q8_0.asmbin`（需要 `grub-pc-bin grub-efi-amd64-bin mtools xorriso`）。无磁盘、无网络的 Proxmox VE 虚拟机：
-
-```bash
-qm create 250 --name asm-llm-os --machine pc --bios seabios --cpu host --cores 8 \
-  --memory 2048 --balloon 0 --vga std --serial0 socket \
-  --sata0 local:iso/asm-llm-os.iso,media=cdrom --boot order=sata0 --ostype other --onboot 0
-qm start 250 && python3 ivybridge/serial_bench.py 250 3; qm stop 250
-```
-
-请将 ISO 挂载为 `sata0`。按上游说明使用 `ide2` 时，GRUB 读取 614 MiB 的模型约需 64 秒；使用 `sata0` 约需 8 秒。`serial_bench.py` 在 Proxmox 主机上运行：它在虚拟机串口套接字上等待 `asm-llm>` 提示符，然后执行 `/bench`。
 
 ## 许可证
 
