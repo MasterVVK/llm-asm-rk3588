@@ -109,7 +109,8 @@ def engine():
 
 def heated(zone, degrees):
     """The temperature of the stand-in's board, all at once (nobody reads half a number)."""
-    open(zone + ".new", "w").write("%d\n" % (degrees * 1000)); os.replace(zone + ".new", zone)
+    new = f"{zone}.{os.getpid()}.{threading.get_ident()}"      # (the stand-in for the engine writes it too, at the same time)
+    open(new, "w").write("%d\n" % (degrees * 1000)); os.replace(new, zone)
 
 
 bad = 0
