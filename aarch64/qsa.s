@@ -42,6 +42,7 @@
         .text
         .global qsa_bl, qsa_init, qsa_dec, qsa_pf, qsa_pf_grp, qsa_mask_rows, qsa_st, qsa_ring, qsa_rl
         .global qsa_pf_pre, qsa_pass, qsa_keep, qsa_pk, qsa_sc, qsa_scs, qsa_q
+        .global qsa_picks, qsa_union, qsa_pass_item, qsa_ginfo, qsa_gbm, qsa_bw
         .global qsa_k0, qsa_kn
 
 // int64 qsa_init(void) -> x0 = 0, or -1: the buffers of QSA (model_init,
@@ -661,13 +662,24 @@ qsa_pf_grp:
 // those up to it) and their number (AQ_N). The picks and the bits of the
 // tokens run on the pool. A layer without an indexer: nothing (all rows)
 qsa_pass:
-        stp     x29, x30, [sp, #-64]!
-        stp     x19, x20, [sp, #16]
-        stp     x21, x22, [sp, #32]
-        str     x23, [sp, #48]
         ADR_L   x9, qsa_pk
         ldr     x9, [x9, x0, lsl #3]
         cbz     x9, 9f
+        stp     x29, x30, [sp, #-32]!
+        add     x9, x1, x2
+        sub     x9, x9, #1                      // the last token's position
+        stp     x1, x9, [sp, #16]
+        bl      qsa_picks
+        ldp     x0, x1, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        b       qsa_union
+9:      ret
+
+// void qsa_picks(layer x0, n x1, pos0 x2, b0 x3): of qsa_pass: the blocks of
+// each token, bits in its row of qsa_gbm
+qsa_picks:
+        stp     x29, x30, [sp, #-32]!
+        str     x20, [sp, #16]
         mov     x20, x1
         ADR_L   x9, qsa_gp
         stp     x0, x3, [x9]
@@ -679,7 +691,6 @@ qsa_pass:
         add     x2, x2, #1
         subs    x10, x10, #1
         b.ne    1b
-        sub     x21, x2, #1                     // the last token's position
         ADR_L   x0, qsa_pick_item               // their keep blocks
         bl      tp_for
         ADR_L   x9, qsa_keep
@@ -715,6 +726,20 @@ qsa_pass:
 5:      add     x9, x9, x14, lsl #3
         subs    x15, x15, #1
         b.ne    2b
+        ldr     x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void qsa_union(uint64 n x0, uint64 last x1): of qsa_pass: from the bits of
+// the n tokens, the last at that position, their union and each one's rows of it
+qsa_union:
+        stp     x29, x30, [sp, #-48]!
+        stp     x20, x21, [sp, #16]
+        str     x22, [sp, #32]
+        mov     x20, x0
+        mov     x21, x1
+        ADR_L   x9, qsa_bw
+        ldr     x14, [x9]
         ADR_L   x9, qsa_gbm                     // the blocks of any of them
         ldr     x9, [x9]
         ADR_L   x10, qsa_bl
@@ -751,10 +776,9 @@ qsa_pass:
         ADR_L   x0, qsa_pass_item
         mov     x1, x20
         bl      tp_for
-9:      ldr     x23, [sp, #48]
-        ldp     x21, x22, [sp, #32]
-        ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #64
+        ldr     x22, [sp, #32]
+        ldp     x20, x21, [sp, #16]
+        ldp     x29, x30, [sp], #48
         ret
 
 // void qsa_pass_item(uint64 k x0): token k's rows of qsa_pass's union, a bit

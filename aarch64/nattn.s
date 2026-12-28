@@ -37,16 +37,10 @@
         .equ NA_M,      (1 << NA_ML)    // tokens of a group
         .equ NA_N,      2048            // positions at most
         .equ NA_PT,     512             // those of a task of scores: 8 banks of features
-        .equ NA_H,      16              // heads, kv heads, heads of each, their values
-        .equ NA_KV,     2
-        .equ NA_G,      8
-        .equ NA_D,      256
         .equ NA_MIN,    16              // tokens of a pass at least
         .ifndef NA_WORK
         .equ NA_WORK,   65536           // and n (2 a + n), twice its pairs of rows
         .endif
-        .equ NA_JT,     24              // tasks of a job at most: 3 cores x 2 kv heads x
-                                        // 4 (NA_N / NA_PT, or 2 halves x 2 parts)
         // the buffer: K, V^T, then a slot's Q, O (part x half), P, S
         .equ NA_KB,     (NA_KV * NA_N * NA_D * 2)
         .equ NA_QB,     (NA_H * NA_M * NA_D * 2)
@@ -64,6 +58,7 @@
 
         .text
         .global na_opt, na_on, na_init, na_pass, na_report
+        .global na_s, na_b, na_zero, na_wait, na_use, na_put, na_go, na_q_item
 
 // void na_init(void): after npu_init and qsa_init, with --npu-att: the buffers.
 // Without one of them, or for another model, the attention stays on the threads
@@ -88,7 +83,10 @@ na_init:
         mov     x13, #NA_D
         ccmp    x12, x13, #0, eq
         b.ne    8f
-        ldr     x0, =NA_SIZE
+        bl      nh_init                 // (with --npu-docs: its bytes, or 0)
+        ldr     x9, =NA_SIZE
+        cmp     x0, x9
+        csel    x0, x0, x9, hi
         mov     x1, #NPU_MEM_PAGES
         ADR_L   x2, na_b
         mov     x3, #0
@@ -144,12 +142,12 @@ na_pass:
         b.lo    8f
         add     x22, x1, x2             // x22 = the rows
         cmp     x22, #NA_N
-        b.hi    8f
+        b.hi    7f
         lsr     x9, x22, #2
         ADR_L   x10, qsa_keep
         ldr     x10, [x10]
         cmp     x9, x10
-        b.hi    8f
+        b.hi    7f
         mov     x19, x1                 // x19 = n
         mov     x20, x2                 // x20 = a
         ADR_L   x9, npu_herr            // (an NPU that failed: its matmuls say so)
@@ -229,6 +227,8 @@ na_pass:
         add     x11, x11, x19
         stp     x10, x11, [x9]
         mov     x0, #1
+        b       9f
+7:      bl      nh_pass                 // past the budget: nahot.s
         b       9f
 8:      mov     x0, #0
 9:      ldp     x23, x24, [sp, #48]
@@ -755,19 +755,52 @@ na_submit:
 4:      mov     x9, #1
         stp     xzr, x9, [sp, #(NS_P + NT_EW)]
         mov     x9, #NA_JT
-        madd    x21, x28, x9, x25       // x21 = its list
+        madd    x1, x28, x9, x25        // its list
+        add     x9, sp, #NS_C0          // the core's task before chains to it
+        ldr     x9, [x9, x22, lsl #3]
+        cmp     x25, x9
+        cset    x2, ne
+        add     x0, sp, #NS_P
+        bl      na_put
+        add     x25, x25, #1
+        b       3b
+5:      add     x23, x23, #1
+        cmp     x23, #NA_KV
+        b.lo    2b
+        add     x22, x22, #1
+        cmp     x22, #3
+        b.lo    1b
+        str     x25, [sp, #(NS_C0 + 24)]
+        mov     x0, x28
+        add     x1, sp, #NS_C0
+        bl      na_go
+        ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #NS_SZ
+        ret
+
+// void na_put(uint64 *p x0, uint64 t x1, uint64 chain x2): task t of the table, by
+// npa_task's parameters at p; chain: the list before it goes on with it
+na_put:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        mov     x19, x1
+        mov     x20, x2
+        mov     x1, x0
         ADR_L   x9, na_b + NB_SZ
         ldr     x0, [x9, #NB_PTR]
-        add     x0, x0, x21, lsl #10
-        add     x1, sp, #NS_P
+        add     x0, x0, x19, lsl #10
         bl      npa_task
         ADR_L   x9, na_b + NB_SZ
         ldp     x10, x9, [x9, #NB_OBJ]  // (NB_DMA)
-        add     x9, x9, x21, lsl #10
+        add     x9, x9, x19, lsl #10
         ADR_L   x10, na_b + 2 * NB_SZ
         ldr     x0, [x10, #NB_PTR]
         mov     x10, #40                // struct rknpu_task
-        madd    x0, x21, x10, x0
+        madd    x0, x19, x10, x0
         stp     wzr, wzr, [x0]          // flags, op_idx
         mov     w10, #0x1d              // enable_mask: PC, CNA, DPU, DPU RDMA
         mov     w11, #0x300             // int_mask: the end of the DPU
@@ -777,13 +810,10 @@ na_submit:
         mov     w10, #NPU_TASK_BODY     // regcfg_amount, regcfg_offset
         stp     w10, wzr, [x0, #24]
         str     x9, [x0, #32]           // regcmd_addr
-        add     x10, sp, #NS_C0         // the core's task before chains to it
-        ldr     x10, [x10, x22, lsl #3]
-        cmp     x25, x10
-        b.eq    41f
+        cbz     x20, 1f
         ADR_L   x10, na_b + NB_SZ
         ldr     x0, [x10, #NB_PTR]
-        sub     x10, x21, #1
+        sub     x10, x19, #1
         add     x0, x0, x10, lsl #10
         lsl     x10, x9, #16
         movk    x10, #0x0010            // PC_BASE_ADDRESS: this list
@@ -793,15 +823,18 @@ na_submit:
         movk    x10, #NPU_CHAIN_AMOUNT, lsl #16
         movk    x10, #T_PC, lsl #48
         str     x10, [x0, #((NPU_TASK_BODY + 1) * 8)]
-41:     add     x25, x25, #1
-        b       3b
-5:      add     x23, x23, #1
-        cmp     x23, #NA_KV
-        b.lo    2b
-        add     x22, x22, #1
-        cmp     x22, #3
-        b.lo    1b
-        str     x25, [sp, #(NS_C0 + 24)]
+1:      ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void na_go(uint64 j x0, uint64 *c x1): job j to the NPU, its number into
+// na_gen: its tasks NA_JT j + c[0] .. c[1] on core 0, .. c[2], .. c[3] on 1, 2
+na_go:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        str     x28, [sp, #32]
+        mov     x28, x0
+        mov     x19, x1
         ADR_L   x20, na_sub             // one submit: the three chains
         mov     x9, #112
         madd    x20, x28, x9, x20
@@ -812,7 +845,8 @@ na_submit:
         mov     w9, #NPU_JOB_FLAGS
         mov     w10, #6000              // ms
         stp     w9, w10, [x20]
-        str     w25, [x20, #12]         // task_number
+        ldr     x9, [x19, #24]
+        str     w9, [x20, #12]          // task_number
         ADR_L   x9, na_b + 2 * NB_SZ
         ldr     x9, [x9, #NB_OBJ]
         str     x9, [x20, #24]          // task_obj_addr (domain 0)
@@ -821,7 +855,7 @@ na_submit:
         stp     w9, w10, [x20, #56]     // core_mask, fence_fd
         mov     x9, #NA_JT
         mul     x9, x28, x9             // the job's first
-        add     x10, sp, #NS_C0
+        mov     x10, x19
         add     x11, x20, #80           // subcore_task[2 + c]: the first, how many
         mov     x12, #3
 6:      ldp     x13, x14, [x10], #8
@@ -848,12 +882,9 @@ na_submit:
         ldr     w10, [x9]
         ADR_L   x9, na_gen
         str     w10, [x9, x28, lsl #2]
-        ldp     x27, x28, [sp, #80]
-        ldp     x25, x26, [sp, #64]
-        ldp     x23, x24, [sp, #48]
-        ldp     x21, x22, [sp, #32]
+        ldr     x28, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #NS_SZ
+        ldp     x29, x30, [sp], #48
         ret
 
 // void na_report(void): a line on the prompt's passes whose attention the NPU made

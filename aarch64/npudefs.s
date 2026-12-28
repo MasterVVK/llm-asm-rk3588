@@ -75,3 +75,11 @@
         .equ T_CORE,    0x0801
         .equ T_DPU,     0x1001
         .equ T_RDMA,    0x2001                  // DPU RDMA
+
+        // Qwen4's attention on the NPU: nattn.s, nahot.s
+        .equ NA_H,      16              // heads, kv heads, heads of each, their values
+        .equ NA_KV,     2
+        .equ NA_G,      8
+        .equ NA_D,      256
+        .equ NA_JT,     24              // tasks of a job at most: 3 cores x 2 kv heads x
+                                        // 4 (NA_N / NA_PT, or 2 halves x 2 parts)

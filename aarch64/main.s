@@ -219,6 +219,7 @@ _start:
         FLAG    flg_npumem, .Lopt_npumem
         FLAG    flg_npumin, .Lopt_npumin
         FLAG    flg_npuatt, .Lopt_npuatt
+        FLAG    flg_npudoc, .Lopt_npudoc
         FLAG    flg_side, .Lopt_side
         FLAG    flg_gpu, .Lopt_gpu
         FLAG    flg_gpudir, .Lopt_gpudir
@@ -342,6 +343,11 @@ _start:
 .Lopt_npuatt:                           // nattn.s: Qwen4's attention in the prompt
         mov     x0, #1
         ADR_L   x1, na_opt
+        str     x0, [x1]
+        b       .Lnext
+.Lopt_npudoc:                           // nahot.s: and past QSA's budget
+        mov     x0, #1
+        ADR_L   x1, nh_opt
         str     x0, [x1]
         b       .Lnext
 .Lopt_npumin: NEXT_ARG x0
@@ -1062,6 +1068,7 @@ _start:
 .Lgpu_reported:
         bl      gd_report               // --gpu-direct: the same
         bl      na_report               // --npu-att: the same
+        bl      nh_report
         .ifdef NPU_PROF
         bl      npu_prof_print
         .endif
@@ -3872,6 +3879,7 @@ flg_npuany: .asciz "--npu-any"
 flg_npumem: .asciz "--npu-mem"
 flg_npumin: .asciz "--npu-min"
 flg_npuatt: .asciz "--npu-att"
+flg_npudoc: .asciz "--npu-docs"
 flg_side: .asciz "--side"
 flg_gpu: .asciz "--gpu"
 flg_gpudir: .asciz "--gpu-direct"
@@ -4023,6 +4031,7 @@ msg_usage:
         .ascii "  --npu-min <n>        Qwen3.6/Qwen4 with --npu: prompts of fewer tokens on the CPU (default 34)\n"
         .ascii "  --npu-att            Qwen4 with --npu: a prompt's attention, up to 2048 rows, on the NPU;\n"
         .ascii "                       other last bits than the threads'\n"
+        .ascii "  --npu-docs           With --npu-att: past 2048 rows too, the blocks that many tokens want there\n"
         .ascii "  --gpu                The prompt's experts with the most tokens on the Mali-G610 (Q4_K or IQ4_XS gate/up, Q4_K\n"
         .ascii "                       or Q5_K down; without the kernels empty dispatches run and those experts stay on the CPU)\n"
         .ascii "  --gpu-direct         The Mali-G610 as one more worker for the prompt's experts (Q4_K gate/up, Q4_K or Q5_K\n"

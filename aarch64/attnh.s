@@ -59,7 +59,7 @@
 
         .text
         .global attn_h_pass, attn_h_dec, ah_on, ah_q16, ah_k16, ah_sc, ah_qs, ah_ss, ah_fl, ah_nm, qsa_scd
-        .global ah_w, ah_from, ah_pick, ah_sm_item, ah_vl_item, ah_iq
+        .global ah_w, ah_from, ah_pick, ah_picks, ah_q_item, ah_sc_item, ah_sm_item, ah_vl_item, ah_iq
 
 // uint64 attn_h_dec(uint64 layer x0, uint64 pos x1) -> x0 as attn_h_pass: the
 // attention of decode's token at pos, q in buf_q, the output into buf_att_out
@@ -131,6 +131,24 @@ attn_h_pass:
 // x4): the group in aq_st, its queries by item (ah_q_item) and the blocks that
 // they pick: stages 1 and 2
 ah_pick:
+        stp     x29, x30, [sp, #-32]!
+        add     x9, x1, x2
+        sub     x9, x9, #1
+        stp     x1, x9, [sp, #16]
+        bl      ah_picks
+        ldp     x0, x1, [sp, #16]
+        bl      qsa_union
+        ADR_L   x10, aq_st
+        ldr     x9, [x10, #AQ_NB]
+        add     x9, x9, #15
+        lsr     x9, x9, #4
+        str     x9, [x10, #AQ_NW]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void ah_picks(the same): of it all but the union: each token's blocks as bits
+// (qsa_picks)
+ah_picks:
         stp     x29, x30, [sp, #-64]!
         mov     x29, sp
         stp     x19, x20, [sp, #16]
@@ -143,7 +161,7 @@ ah_pick:
         str     x2, [x20, #AQ_POS]
         str     x3, [x20, #AQ_B0]
         str     x0, [x20, #AQ_LAYER]
-        str     xzr, [x20, #AQ_K0]
+        stp     xzr, xzr, [x20, #AQ_K0] // (AQ_W0)
         add     x9, x2, x1              // the last token's visible blocks, 0
         lsr     x9, x9, #2              // within the budget: no scores
         ADR_L   x10, qsa_keep
@@ -171,12 +189,8 @@ ah_pick:
         mov     x1, x21
         ldr     x2, [x20, #AQ_POS]
         ldr     x3, [x20, #AQ_B0]
-        bl      qsa_pass
+        bl      qsa_picks
         str     xzr, [x23]
-        ldr     x9, [x20, #AQ_NB]
-        add     x9, x9, #15
-        lsr     x9, x9, #4
-        str     x9, [x20, #AQ_NW]
         ldr     x23, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
@@ -1063,7 +1077,7 @@ ah_vl_item:
         add     x9, x9, #64
         subs    x13, x13, #64
         b.ne    3b
-        mov     x23, #0                 // the chunk's first word
+        ldr     x23, [x28, #AQ_W0]      // the chunk's first word
 4:      str     x23, [sp, #AHV_W]
         lsl     x9, x23, #4             // its blocks
         ldr     x15, [x28, #AQ_NB]

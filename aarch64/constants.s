@@ -768,7 +768,8 @@
         .equ AQ_LAYER,  88              // the layer (attnh.s)
         .equ AQ_N,      96              // u64 [AH_G] rows of each token
         .equ AQ_K0,     (AQ_N + 8 * AH_G) // the first token whose sums the threads make (gxattn.s)
-        .equ AQ_ST,     (AQ_K0 + 8)
+        .equ AQ_W0,     (AQ_K0 + 8)     // the first word of 16 blocks whose sums they make (nahot.s)
+        .equ AQ_ST,     (AQ_W0 + 8)
         .equ AH_SCB,    (9 << 12)       // ah_sm_item: bytes of a quad's scores on its stack
 
         .ifndef PF4                     // the prefetch distance of the GEMV copies for four or
