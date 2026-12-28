@@ -398,3 +398,51 @@
 # and 109.1 tokens a second). The first part gains 4.1%, the others 9 to 11%: the later in the text, the more blocks
 # a query picks from. The GPU made the scores of every token of the ten layers, and of the sums over V 12% at 1750
 # tokens and 72% in the last part of the document; its clock was 326 to 352 MHz in the prompts, up to 749 there.
+#
+# 31. A long prompt's passes that overlap, its experts in parts and DeltaNet's steps on the GPU (--wave auto; wave.s,
+# flow.s, gxdn.s; kernels dnc, dnk, dnh4, dnn), windows 223 to 233 (27 December). As in section 30 (-c 65536 --talks 3
+# --kv f16, the 6-bit overlay, drafts, no clock raised), orders in turn by a test build's request flags, every request
+# from 66 C or below, every logits sum as its order gave it before. Seconds, medians of three to five:
+#                                                         1100     1350     1750     2048
+#   window 223: without the GPU                          9.330             14.694   17.471
+#     --gpu-direct, one pass after the other             8.794             13.989   16.328
+#     --gpu-direct, passes that overlap                  8.537             13.406   15.646
+#     two parts, overlap, DeltaNet's steps on the GPU    7.648             12.384   14.288
+#   window 229: the last of these again                  7.594    9.212   12.460   14.069
+#     and the earliest pass that is ready first          7.508    8.915   11.873   13.854
+#     three parts instead of two                         7.982    9.281   12.049   14.141
+# Below 1000 tokens (window 232), all with the logits of --gpu-direct alone:
+#                                                          370      556      720      886
+#   passes that overlap                                  3.789    5.025    6.380    7.553
+#   one after the other                                  3.602    4.825    5.976    7.288
+# in each of the twelve pairs the second was faster. So --wave auto takes the order of the last table's second line
+# below 1000 tokens to run, and that of window 229's second line from there on. The two builds as a server runs them,
+# one after the other (window 233), medians of three:
+#                                                 250      556      886     1100     1350     1750     2048
+#   --gpu-direct, passes that overlap           2.737    5.006    7.461    8.427   10.206   13.331   15.840
+#   --wave auto                                 2.605    4.897    7.238    7.477    9.004   11.949   14.175
+# (at 250 tokens the three runs of one build lie up to 0.5 s apart, more than the two builds do)
+# --wave-from 512 (windows 244 and 245, 27 December): 45 questions of 512 to 999 tokens as a chat sends them, 30 with a
+# document, each read in both orders, which of them first in turn; then the same answer, 20,739 tokens in all, read the
+# same way after both. Seconds, means; and how the medians of the pairs differ:
+#                                       512 to 639   640 to 799   800 to 999    all 45
+#   questions                                 17           13           15         45
+#   the order below the bound               4.83         6.06         7.68       6.14
+#   the order from the bound on             4.46         5.66         6.32       5.43
+#   median of the pairs                    -7.7%        -7.1%       -15.7%      -8.9%
+# faster in 44 of the 45. KL from the exact calculation over the answers' tokens alone: 0.0183 and 0.0186, the
+# difference 0.0003 +- 0.0004; the same likeliest token in 97.26% and 97.12% of the places. Only the
+# answers count here: inside the one question that was looked at token by token the board was 0.17 from the exact
+# calculation, and that calculation with the overlay's 6-bit rows was 0.16 from it as well.
+# The same key on the prompts of the tables above (window 241, 28 December), seconds, medians of three:
+#                                                          512      556      720      886
+#   --wave auto                                          4.607    4.791    5.988    7.209
+#   --wave auto --wave-from 512                          4.465    4.503    5.469    6.161
+#
+# At 2048 tokens the GPU was busy for 6.9 s with 85% of the pairs of its 32 layers and for 2.7 s with DeltaNet's 240
+# passes, at 0.9 GHz by its own counter, and had nothing to do for 4.2 of the 13.9 s. The norms and the means of the
+# streams took the threads 4.1 s, the attention of ten layers 2.4 s.
+#
+# Tried beside it and not in the code: inputs and outputs of the NPU's matmuls in lines of 4 tokens (the threads'
+# steps 0.8 s shorter, the NPU's jobs longer by more than that); the mixers of the streams on the GPU in all layers
+# (slower) or in the first eight alone (no gain).

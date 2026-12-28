@@ -1575,3 +1575,16 @@
 # answers of 300 tokens and more, some with reasoning. 484 answers were compared with the first one to the same
 # question, and none differed. After the first round the engine's memory stayed between 21,360 and 21,372 MiB, with 454
 # mappings, 5 files and 11 threads. SoC 78.5 C, A76 84.0 C, GPU 72.0 C at most, least memory available 7,368 MB.
+#
+# Several answers at once (window 213, 26 December; scripts/serve.py --talks 6 --together 4, -c 65536 --kv f16, the 6-bit
+# overlay, drafts, no clock raised, no --cool): each group starts together, greedy answers of 1200 (one, four) or 1750
+# tokens (two), tokens a second:
+#                     all answers   each                       together for   the hottest sensor, minutes 1 to 3
+#   one                     13.92
+#   two                     16.83   10.11, 8.45                       173 s   81.3   84.0   86.7 C
+#   four                    19.55   5.13, 5.28, 4.95, 6.17            192 s   81.3   85.0   87.6 C
+#   the four again          19.92   5.23, 5.27, 4.98, 6.20            193 s   80.3   84.0   86.7 C
+# All answers: the group's tokens over the time from the first question to the last word. The answers are not alike:
+# drafts are right more often in some texts than in others. In the last minute the hottest place still became 2.5 to 3
+# degrees warmer than in the one before, so --cool and --cool-beside are for a server with a long queue. The four again
+# gave the same words. Least memory available 7,156 MB.
