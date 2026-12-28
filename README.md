@@ -42,4 +42,4 @@ The project began as a fork of [llm.asm](https://github.com/alesha-pro/llm.asm) 
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The original work is © 2026 Alexey Fateev.
+MIT, see [LICENSE](LICENSE). © 2026 MasterVVK; the original work this project grew from is © 2026 Alexey Fateev.

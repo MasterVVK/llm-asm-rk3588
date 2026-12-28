@@ -42,4 +42,4 @@ sh aarch64/build.sh
 
 ## Лицензия
 
-MIT, см. [LICENSE](LICENSE). Исходная работа © 2026 Alexey Fateev.
+MIT, см. [LICENSE](LICENSE). © 2026 MasterVVK; исходная работа, из которой вырос проект, © 2026 Alexey Fateev.

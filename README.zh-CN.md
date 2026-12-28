@@ -42,4 +42,4 @@ sh aarch64/build.sh
 
 ## 许可证
 
-MIT，见 [LICENSE](LICENSE)。原始作品 © 2026 Alexey Fateev。
+MIT，见 [LICENSE](LICENSE)。© 2026 MasterVVK；本项目所源自的原始作品 © 2026 Alexey Fateev。
