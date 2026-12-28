@@ -195,6 +195,8 @@ na_pass:
         lsl     x1, x1, #4              // (16 heads)
         ADR_L   x0, npa_smax_item
         bl      tp_for
+        mov     x0, #NA_KV
+        bl      npa_p_clean
         lsl     x0, x24, #1
         add     x0, x0, #1
         bl      na_submit

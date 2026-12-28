@@ -18,12 +18,13 @@
 //  4. a job, S = Q K^T over the hot rows, in f16;
 //  and for each AH_G tokens of the group
 //  5. nh_union: their other blocks behind the hot ones, their bits of all;
-//  6. nh_in_item: their scores of the hot blocks out of S to where ah_sc_item
-//     puts them; ah_sc_item: those of the others;
-//  7. ah_sm_item: the softmax over both, the blocks that weigh much with scores
-//     in f32 again;
-//  8. nh_p_item: the weights of the hot blocks into P, zeros for the rest;
-//     ah_vl_item: the sums over the others' values, into buf_batt;
+//  6. ah_sc_item: their scores of the others, where they stand in a token's list;
+//  7. nh_w_item, 8 tokens and 4 heads: their scores of the hot blocks out of S to
+//     the head of that list, ah_sm_item's softmax over both (the blocks that
+//     weigh much with scores in f32 again), the weights of the hot ones into P,
+//     zeros for the rest;
+//  8. ah_vl_item: the sums over the others' values, into buf_batt; npa_p_clean:
+//     P out of the caches;
 //  9. a job, O = P V, sums in f32; nh_out_item adds them.
 //
 // The pass's own blocks are never hot: a token's incomplete block has to be the
@@ -210,24 +211,17 @@ nh_pass:
         b.hs    5f
         bl      nh_union
         ADR_L   x27, aq_st
-        ADR_L   x0, nh_in_item
-        ldr     x1, [x27, #AQ_M]
-        add     x1, x1, #7
-        lsr     x1, x1, #3
-        lsl     x1, x1, #2
-        bl      tp_for
         ADR_L   x0, nh_sc_item
         ldr     x1, [x27, #AQ_NW]
         ldr     x9, [x28, #NHS_HW]
         sub     x1, x1, x9
         lsl     x1, x1, #1              // (2 kv heads)
         bl      tp_for
-        ADR_L   x0, ah_sm_item
+        ADR_L   x0, nh_w_item
         ldr     x1, [x27, #AQ_M]
+        add     x1, x1, #7
+        lsr     x1, x1, #3
         lsl     x1, x1, #2              // (quads of heads)
-        bl      tp_for
-        ADR_L   x0, nh_p_item
-        ldr     x1, [x27, #AQ_M]
         bl      tp_for
         ADR_L   x9, ah_nm               // the heads' norms, for nh_out_item
         ldr     x9, [x9]
@@ -247,7 +241,9 @@ nh_pass:
         add     x26, x26, #AH_G
         cmp     x26, #NH_M
         b.lo    4b
-5:      lsl     x0, x25, #1
+5:      mov     x0, #NA_KV
+        bl      npa_p_clean             // P to memory
+        lsl     x0, x25, #1
         add     x0, x0, #1
         bl      nh_submit
         ADR_L   x9, na_s                // (as nh_out needs it)
@@ -889,11 +885,11 @@ nh_union:
 
 // nh_in_item(item x0): 8 tokens (item / 4) and a quad of heads: their scores of
 // their own hot blocks out of S (npa_cur; a line has 4 positions of 8 tokens of
-// a head) to their places in ah_sc: rows of 4 heads in f32, times tp_scale. What this leaves
-// after a token's last one is the first of its other blocks' (ah_sc_item, after
-// this) or room for a block.
+// a head) to their places in ah_sc: rows of 4 heads in f32, times tp_scale.
+// Nothing is written past a token's last hot block: the others' scores
+// (ah_sc_item) are there already.
         .equ NHI_D,     96              // tokens there are, bytes of a token's scores
-        .equ NHI_SZ,    192             // [128..192): scores of no token
+        .equ NHI_SZ,    (128 + 8 * 64)  // [128..): a block's scores, 8 tokens
         .macro  NH_TOK i, r, b          // token i: its scores' place, its bits
         ldp     x12, x16, [sp, #NHI_D]
         mov     x15, #\i
@@ -903,14 +899,23 @@ nh_union:
         csel    x\r, x16, x27, hi
         csel    x\b, x15, x28, hi
         .endm
-        .macro  NH_ON r, b              // on by a block, if it is the token's
+        .macro  NH_ON i, r, b           // the block's to token i, if it is its own
+        .if     \b
         ldr     x15, [x\b]
         lsr     x15, x15, x16
-        and     x15, x15, #1
-        add     x\r, x\r, x15, lsl #6
+        .else
+        lsr     x15, x12, x16
+        .endif
+        tbz     x15, #0, 77f
+        ldp     q0, q1, [sp, #(128 + 64 * \i)]
+        ldp     q2, q3, [sp, #(160 + 64 * \i)]
+        stp     q0, q1, [x\r], #32
+        stp     q2, q3, [x\r], #32
+77:
         .endm
 nh_in_item:
-        stp     x29, x30, [sp, #-NHI_SZ]!
+        sub     sp, sp, #NHI_SZ
+        stp     x29, x30, [sp]
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
@@ -1041,25 +1046,23 @@ nh_in_item:
         fmul    v21.4s, v21.4s, v24.4s
         fmul    v22.4s, v22.4s, v24.4s
         fmul    v23.4s, v23.4s, v24.4s
-        str     q16, [x4, #\o]
-        str     q17, [x5, #\o]
-        str     q18, [x6, #\o]
-        str     q19, [x7, #\o]
-        str     q20, [x8, #\o]
-        str     q21, [x9, #\o]
-        str     q22, [x10, #\o]
-        str     q23, [x11, #\o]
+        str     q16, [sp, #(128 + 64 * 0 + \o)]
+        str     q17, [sp, #(128 + 64 * 1 + \o)]
+        str     q18, [sp, #(128 + 64 * 2 + \o)]
+        str     q19, [sp, #(128 + 64 * 3 + \o)]
+        str     q20, [sp, #(128 + 64 * 4 + \o)]
+        str     q21, [sp, #(128 + 64 * 5 + \o)]
+        str     q22, [sp, #(128 + 64 * 6 + \o)]
+        str     q23, [sp, #(128 + 64 * 7 + \o)]
         .endr
-        lsr     x15, x12, x16           // on, if the block is the token's
-        and     x15, x15, #1
-        add     x4, x4, x15, lsl #6
-        NH_ON   5, 20
-        NH_ON   6, 21
-        NH_ON   7, 22
-        NH_ON   8, 23
-        NH_ON   9, 24
-        NH_ON   10, 25
-        NH_ON   11, 26
+        NH_ON   0, 4, 0
+        NH_ON   1, 5, 20
+        NH_ON   2, 6, 21
+        NH_ON   3, 7, 22
+        NH_ON   4, 8, 23
+        NH_ON   5, 9, 24
+        NH_ON   6, 10, 25
+        NH_ON   7, 11, 26
 7:      .irp    h, 0, 1, 2, 3
         add     x\h, x\h, #64
         .endr
@@ -1080,7 +1083,8 @@ nh_in_item:
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #NHI_SZ
+        ldp     x29, x30, [sp]
+        add     sp, sp, #NHI_SZ
         ret
 
 // nh_sc_item(item x0): ah_sc_item for the words of blocks that are not hot
@@ -1095,9 +1099,9 @@ nh_sc_item:
         madd    x0, x13, x10, x14
         b       ah_sc_item
 
-// nh_p_item(token k x0 of the group in aq_st): its 16 heads' weights of the hot
+// nh_p(token k x0 of the group in aq_st, quad x1): the quad's weights of the hot
 // rows into P (the layout: npa_smax_item, npu.s), zeros for the blocks that are
-// not its own; the lines to memory for the NPU. Leaf.
+// not the token's own; npa_p_clean puts the lines to memory for the NPU. Leaf.
         .macro  NH_TWO i, a, b, c, e    // blocks 2 i, 2 i + 1: heads 0-3
         sbfx    x11, x9, #(8 * \i), #1
         sbfx    x12, x9, #(8 * \i + 4), #1
@@ -1122,8 +1126,7 @@ nh_sc_item:
         uzp2    v\c\().8h, v4.8h, v6.8h
         uzp2    v\e\().8h, v5.8h, v7.8h
         .endm
-nh_p_item:
-        sub     sp, sp, #64
+nh_p:   sub     sp, sp, #64
         stp     x19, x20, [sp]
         stp     x21, x22, [sp, #16]
         stp     x23, x24, [sp, #32]
@@ -1144,8 +1147,9 @@ nh_p_item:
         ldp     x25, x26, [x9]          // x26 = bytes of a quad's
         ldr     x9, [x9, #16]
         madd    x25, x9, x0, x25        // x25 = its weights
-        mov     x17, #0                 // quad
-1:      mov     x0, x25                 // x0 = the weights
+        mov     x17, x1                 // x17 = the quad
+        madd    x25, x17, x26, x25
+        mov     x0, x25                 // x0 = the weights
         mov     x1, x24                 // x1 = the words
         mov     x2, #0                  // x2 = position
         lsr     x3, x17, #1
@@ -1189,7 +1193,6 @@ nh_p_item:
         stp     q28, q29, [x8]
         stp     q30, q31, [x8, #32]
         .irp    r, 5, 6, 7, 8
-        dc      cvac, x\r
         add     x\r, x\r, #1024
         .endr
         lsr     x9, x9, #32
@@ -1198,11 +1201,6 @@ nh_p_item:
         add     x2, x2, #64
         cmp     x2, x21
         b.lo    2b
-        add     x25, x25, x26
-        add     x17, x17, #1
-        cmp     x17, #4
-        b.lo    1b
-        dsb     sy
         ldp     x25, x26, [sp, #48]
         ldp     x23, x24, [sp, #32]
         ldp     x21, x22, [sp, #16]
@@ -1213,6 +1211,36 @@ nh_p_item:
         movi    v\r\().2d, #0
         .endr
         b       5b
+
+// nh_w_item(item x0): 8 tokens (item / 4) and a quad of heads from S to P: their
+// scores of the hot blocks to those of the others, the softmax over both, the
+// weights of the hot ones into P: one after the other, so that the scores (a
+// quarter of a megabyte) stay in the core's cache
+nh_w_item:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        and     x20, x0, #3             // x20 = quad
+        lsr     x19, x0, #2
+        lsl     x19, x19, #3            // x19 = token
+        bl      nh_in_item
+        ADR_L   x9, aq_st
+        ldr     x21, [x9, #AQ_M]
+        add     x9, x19, #8
+        cmp     x21, x9
+        csel    x21, x21, x9, lo        // x21 = their end
+1:      add     x0, x20, x19, lsl #2
+        bl      ah_sm_item
+        mov     x0, x19
+        mov     x1, x20
+        bl      nh_p
+        add     x19, x19, #1
+        cmp     x19, x21
+        b.lo    1b
+        ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
 
 // int nh_out(uint64 g x0) -> 0, or the ioctl's error: the sums of group g over the
 // hot rows, when their job is done, onto the threads' in buf_batt

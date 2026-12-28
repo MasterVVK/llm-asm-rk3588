@@ -305,7 +305,7 @@
         .global npa_smax, npa_out, npa_act, npa_wr, npa_head_rows
         .global npu_mem_cap, npu_mem_avail, npu_mem0, npu_nrt, npu_ple
         .global npu_late, npu_hang, nap_second, hw_end
-        .global npu_alloc, npu_cm, npu_kick, npu_hm, npa_task, npa_cur, npa_smax_item
+        .global npu_alloc, npu_cm, npu_kick, npu_hm, npa_task, npa_cur, npa_smax_item, npa_p_clean
         .global npu_nxb, npu_xj_new, npu_xj_add, npu_xj_go, npu_hgen, npu_hdone, npu_hres
         .ifdef NPU_PROF
         .global npu_prof_print, npu_prof_mark
@@ -4749,8 +4749,28 @@ npa_smax:
         mul     x1, x1, x9
         ADR_L   x0, npa_smax_item
         bl      tp_for
+        ADR_L   x9, g_ctx
+        ldr     x0, [x9, #CTX_N_HEADS]
+        ADR_L   x9, tp_gqa
+        ldr     w9, [x9]
+        udiv    x0, x0, x9
+        bl      npa_p_clean
         ldp     x29, x30, [sp], #16
         ret
+
+// void npa_p_clean(uint64 kv x0): the P weights of the half in npa_cur, kv heads
+// of NK rows of Npad f16, out of the caches to memory, on all threads, before
+// the job that reads them
+npa_p_clean:
+        ADR_L   x9, npa_cur
+        ldr     x10, [x9, #NG_NK]
+        ldr     x11, [x9, #NG_NPAD]
+        mul     x1, x0, x10
+        mul     x1, x1, x11
+        lsl     x1, x1, #1
+        ldr     x0, [x9, #NC_PW]
+        mov     x2, #0
+        b       npu_cm
 
 // void npa_out(uint64 layer x0, uint64 slot x1): O^T of the half in the slot
 // (after npu_mm_post of its P V job) into the input of O there (npu_mm_in)
@@ -4790,8 +4810,9 @@ npa_out:
 // on the passes of the prompt; then the probabilities in fp16, 32 positions
 // of the four tokens at a time, into their rows of the P weights of the part
 // of P V, zero past each token's positions: each row's 64 bytes written as
-// one line, then the four lines cleaned for the NPU (a clean right behind
-// its line's store would hold up an A55). Leaf.
+// one line. The caller cleans them all for the NPU in one sweep afterwards
+// (npa_p_clean): most have left the caches by then, and a clean of each line
+// right after its store costs more than the store. Leaf.
 npa_smax_item:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
@@ -5000,17 +5021,9 @@ npa_smax_item:
         stp     q0, q0, [x3, #160]
         stp     q0, q0, [x3, #192]
         stp     q0, q0, [x3, #224]
-16:     dc      cvac, x3
-        add     x4, x3, #64
-        dc      cvac, x4
-        add     x4, x3, #128
-        dc      cvac, x4
-        add     x4, x3, #192
-        dc      cvac, x4
-        add     x10, x10, #32
+16:     add     x10, x10, #32
         b       12b
-19:     dsb     sy
-        mov     sp, x29
+19:     mov     sp, x29
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
