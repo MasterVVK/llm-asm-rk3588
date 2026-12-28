@@ -1594,7 +1594,12 @@ q35_prefill:
         ADR_L   x9, jn_on                       // (never several answers' rows)
         ldr     x9, [x9]
         cbnz    x9, 3f
-        mov     x0, x24                         // with the GPU (gxattn.s), or
+        mov     x0, x24                         // on the NPU (nattn.s), with the
+        mov     x1, x26                         // GPU (gxattn.s), or
+        mov     x2, x25
+        bl      na_pass
+        cbnz    x0, 2f
+        mov     x0, x24
         mov     x1, x26
         mov     x2, x25
         bl      ga_pass

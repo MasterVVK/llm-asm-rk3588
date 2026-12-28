@@ -218,6 +218,7 @@ _start:
         FLAG    flg_npuany, .Lopt_npuany
         FLAG    flg_npumem, .Lopt_npumem
         FLAG    flg_npumin, .Lopt_npumin
+        FLAG    flg_npuatt, .Lopt_npuatt
         FLAG    flg_side, .Lopt_side
         FLAG    flg_gpu, .Lopt_gpu
         FLAG    flg_gpudir, .Lopt_gpudir
@@ -337,6 +338,11 @@ _start:
 .Lopt_side: NEXT_ARG x0
         bl      parse_u64
         str     x0, [x24, #O_SIDE]
+        b       .Lnext
+.Lopt_npuatt:                           // nattn.s: Qwen4's attention in the prompt
+        mov     x0, #1
+        ADR_L   x1, na_opt
+        str     x0, [x1]
         b       .Lnext
 .Lopt_npumin: NEXT_ARG x0
         bl      parse_u64
@@ -840,7 +846,8 @@ _start:
         ldr     x0, [x25, #CTX_IS_MOE]  // no NPU: experts as without --npu
         cbnz    x0, 32b
         b       34f
-31:     mov     x0, #NPU_BATCH
+31:     bl      na_init                 // --npu-att: its buffers
+        mov     x0, #NPU_BATCH
         str     x0, [x24, #O_CAP]
         ldr     x1, [x24, #O_BATCH]
         cbnz    x1, 34f
@@ -1054,6 +1061,7 @@ _start:
         bl      gpux_report
 .Lgpu_reported:
         bl      gd_report               // --gpu-direct: the same
+        bl      na_report               // --npu-att: the same
         .ifdef NPU_PROF
         bl      npu_prof_print
         .endif
@@ -3860,6 +3868,7 @@ flg_npu: .asciz "--npu"
 flg_npuany: .asciz "--npu-any"
 flg_npumem: .asciz "--npu-mem"
 flg_npumin: .asciz "--npu-min"
+flg_npuatt: .asciz "--npu-att"
 flg_side: .asciz "--side"
 flg_gpu: .asciz "--gpu"
 flg_gpudir: .asciz "--gpu-direct"
@@ -4009,6 +4018,8 @@ msg_usage:
         .ascii "  --npu-mem <MiB>      Qwen3.6/Qwen4: at most this much fp16 weights pinned for the NPU (default 2048, at least\n"
         .ascii "                       two layers); the other layers take turns in two buffers, converted again for each prompt\n"
         .ascii "  --npu-min <n>        Qwen3.6/Qwen4 with --npu: prompts of fewer tokens on the CPU (default 34)\n"
+        .ascii "  --npu-att            Qwen4 with --npu: a prompt's attention, up to 2048 rows, on the NPU;\n"
+        .ascii "                       other last bits than the threads'\n"
         .ascii "  --gpu                The prompt's experts with the most tokens on the Mali-G610 (Q4_K or IQ4_XS gate/up, Q4_K\n"
         .ascii "                       or Q5_K down; without the kernels empty dispatches run and those experts stay on the CPU)\n"
         .ascii "  --gpu-direct         The Mali-G610 as one more worker for the prompt's experts (Q4_K gate/up, Q4_K or Q5_K\n"

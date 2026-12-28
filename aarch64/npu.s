@@ -103,6 +103,7 @@
 // values of a matmul task were checked on the hardware against exact sums.
 // ============================================================================
         .include "constants.s"
+        .include "npudefs.s"
         .if     DESC_SZ != 128
         .error  "npu_init addresses the v6 descriptors with lsl #7"
         .endif
@@ -119,33 +120,6 @@
         .equ DRM_IOC_PRIME_FD_TO_HANDLE, 0xc00c642e // drm_prime_handle, 12
         .equ NPU_IOC_HEAP_ALLOC, 0xc0184800     // dma_heap_allocation_data, 24
 
-        .equ NPU_MEM_PAGES,     0x403           // NON_CONTIGUOUS | CACHEABLE |
-                                                // IOMMU_LIMIT_IOVA_ALIGNMENT
-        .equ NPU_MEM_UNCACHED,  0               // contiguous, mapped uncached
-        .equ NPU_MEM_KMAP,      8               // and mapped in the kernel (task table)
-        .equ NPU_MEM_LEAST,     0x40000         // bytes of a buffer (npu_alloc)
-        .equ NPU_JOB_FLAGS,     5               // PC mode | ping-pong (blocking)
-        .equ NPU_TASK_OPS,      126             // 64-bit ops of a task's register list
-        .equ NPU_TASK_BODY,     122             // without the 4 ops of the PC tail
-        .equ NPU_TASK_STRIDE,   1024            // bytes between register lists
-        .equ NPU_CHAIN_AMOUNT,  62              // (body + 4 + 1) / 2 - 1, as the driver
-                                                // sets it for the first task
-        .equ NPU_OP_EW_CFG,     75              // ops of the template: DPU_EW_CFG,
-        .equ NPU_OP_RDMA,       104             // the 18 of the DPU RDMA
-
-        // buffer descriptors
-        .equ NB_PTR,    0
-        .equ NB_OBJ,    8
-        .equ NB_DMA,    16
-        .equ NB_SIZE,   24
-        .equ NB_HANDLE, 32
-        .equ NB_SZ,     40
-        .equ NB_IN,     0                       // inputs of a pass
-        .equ NB_OUT,    40                      // outputs of a pass
-        .equ NB_RC,     80                      // register lists
-        .equ NB_TASK,   120                     // task table
-        .equ NB_ATT,    160                     // attention: Q, O^T, P, scores
-        .equ NB_DSZ,    200                     // the five of a slot in a domain
         .equ NB_N,      5
         .equ NPU_MAX_DOM, 16                    // domains of the driver
         .equ NPU_DOM_MIB, 4032                  // device addresses of a domain
@@ -192,52 +166,6 @@
                                                 // 6 or 5 bits (npu_conv_r4)
         .equ NPU_NK,    10                      // entries of npu_kinds, the last one
                                                 // for PLE (NPU_M_PLE)
-
-        // the attention (npa_*): a half of a pass in a slot
-        .equ NPA_PT,    1024                    // positions of a QK^T task, at most
-        .equ NPA_KP,    1024                    // positions of a part of P V (npa_half)
-        .equ NPA_MIN_WORK, 40000                // a pass in one piece below: its
-                                                // attention on the threads (npa_pass)
-        .if     NPA_PT != 1024 || NPA_KP != 1024
-        .error  "npa_setup and npa_half divide by NPA_PT and NPA_KP with shifts"
-        .endif
-        .equ NG_N,      0                       // tokens of the half
-        .equ NG_T0,     8                       // its first token in the pass
-        .equ NG_A0,     16                      // its first position
-        .equ NG_MQ,     24                      // tokens rounded up to 16
-        .equ NG_NK,     32                      // kernels per kv head: G * Mq
-        .equ NG_NPAD,   40                      // positions it attends to, up to 32
-        .equ NG_NT,     48                      // QK^T tasks per kv head
-        .equ NG_PT,     56                      // their positions (the last fewer)
-        .equ NG_NP,     64                      // parts of P V per kv head
-        .equ NG_KP,     72                      // their positions (the last fewer)
-        .equ NG_SZ,     80
-        .equ NC_QW,     80                      // npa_cur: the slot's Q weights,
-        .equ NC_OT,     88                      // O^T, P weights and scores, and the
-        .equ NC_PW,     96                      // layer's K and V features (CPU
-        .equ NC_S,      104                     // addresses)
-        .equ NC_KF,     112
-        .equ NC_VF,     120
-        .equ NC_SZ,     128
-        .equ NT_W,      0                       // npa_task: an image of W x H pixels
-        .equ NT_H,      8
-        .equ NT_K,      16                      // channels
-        .equ NT_N,      24                      // kernels
-        .equ NT_IN,     32                      // features, their plane stride
-        .equ NT_FS,     40
-        .equ NT_WT,     48                      // weights
-        .equ NT_OUT,    56                      // outputs, their plane stride
-        .equ NT_OS,     64
-        .equ NT_EW,     72                      // 1: add the fp16 outputs there
-        .equ NT_F32,    80                      // 1: fp32 outputs
-        .equ NT_SZ,     88
-
-        // targets of the register list ops (block | 1)
-        .equ T_PC,      0x0101
-        .equ T_CNA,     0x0201
-        .equ T_CORE,    0x0801
-        .equ T_DPU,     0x1001
-        .equ T_RDMA,    0x2001                  // DPU RDMA
 
         // --defsym NPU_PROF=1: time of each phase of npu_mm_run per matmul and
         // of the steps of the batched pass, printed by npu_prof_print after the
@@ -377,6 +305,7 @@
         .global npa_smax, npa_out, npa_act, npa_wr, npa_head_rows
         .global npu_mem_cap, npu_mem_avail, npu_mem0, npu_nrt, npu_ple
         .global npu_late, npu_hang, nap_second, hw_end
+        .global npu_alloc, npu_cm, npu_kick, npu_hm, npa_task, npa_cur, npa_smax_item
         .global npu_nxb, npu_xj_new, npu_xj_add, npu_xj_go, npu_hgen, npu_hdone, npu_hres
         .ifdef NPU_PROF
         .global npu_prof_print, npu_prof_mark
