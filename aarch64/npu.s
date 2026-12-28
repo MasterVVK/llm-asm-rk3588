@@ -3284,6 +3284,15 @@ npu_mm_in:
         udiv    x5, x5, x4
         add     x5, x5, #3
         and     x5, x5, #~3             // Mt: tiles of nearly equal size
+        tst     x5, #(NPU_MT_POW - 1)   // planes a multiple of 1024 bytes
+        b.ne    1f                      // apart fall into few sets of the
+        add     x9, x5, #4              // CPU's caches: a line more, where the
+        mul     x10, x9, x4             // banks and the buffer hold it
+        add     x11, x1, #16            // (npu_sizes: 4 rows a tile, 16 at
+        cmp     x9, x14                 // least)
+        ccmp    x10, x11, #2, ls
+        csel    x5, x9, x5, ls
+1:
         ADR_L   x9, npu_st_s
         add     x9, x9, x3, lsl #6
         stp     x2, x1, [x9]            // matmul, B

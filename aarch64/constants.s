@@ -266,6 +266,7 @@
         .equ NPU_HQ,    8               // its helper's queue (npu_kick)
         .equ NPU_BATCH,         256             // with --npu (npu.s): the fp16 tiles of
                                                 // the NPU need passes of a few hundred
+        .equ NPU_MT_POW,        64              // rows of a tile: no multiple of it (npu_mm_in)
         .equ NPU_MIN_B,         16              // smaller passes stay on the CPU
         .equ NPU_M_PLE,         9               // PLE's keys and values (npu.s: npu_ple):
         .equ NPU_L_PLE,         MAX_LAYERS      // the matmul, the layer of its block
