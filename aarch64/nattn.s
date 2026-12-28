@@ -63,7 +63,7 @@
         .endif
 
         .text
-        .global na_opt, na_init, na_pass, na_report
+        .global na_opt, na_on, na_init, na_pass, na_report
 
 // void na_init(void): after npu_init and qsa_init, with --npu-att: the buffers.
 // Without one of them, or for another model, the attention stays on the threads

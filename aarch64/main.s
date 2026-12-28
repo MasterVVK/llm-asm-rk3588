@@ -1977,7 +1977,10 @@ _start:
         mov     x0, #0
         cbz     x1, 1f
         bl      npu_prompt_save         // x0: the attention on the NPU
-1:      ADR_L   x9, srv_rec
+1:      ADR_L   x9, na_on               // (Qwen4's: --npu-att)
+        ldr     x9, [x9]
+        orr     x0, x0, x9
+        ADR_L   x9, srv_rec
         movn    w10, #3
         ldr     x11, [x25, #CTX_VOCAB_SIZE]
         stp     w10, w11, [x9]
