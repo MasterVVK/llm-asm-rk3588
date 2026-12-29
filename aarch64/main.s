@@ -69,7 +69,7 @@
         .equ SRV_ONE,   22                      // that of a prompt read in parts of so many
                                                 // tokens, one a request
         .equ SRV_JOIN,  23                      // that of an answer beside others (joint.s)
-        .equ SRV_FLAGS, 26                      // the bits of the flags that are in use
+        .equ SRV_FLAGS, 27                      // the bits of the flags that are in use
         .equ SRV_OUT,   4096                    // a token frame: ID, length, bytes
         .equ ROWS_KEPT, 512                     // rows_back: these tokens' rows stay
 
@@ -1918,6 +1918,9 @@ _start:
         //            --npu-docs, whatever that says;
         //            bit 25: the IQ4_XS experts of this prompt are not the
         //            GPU's, as in a run of fewer than 1121 tokens (wave.s)
+        //            bit 26: the last layer for every token of the prompt,
+        //            not only where an answer or a talk's state begins
+        //            (q35.s: pf_layer); the logits are the same
         //   ready    0xfffffffc (0xfffffffd: frames without what the talks
         //            hold), vocabulary, KV length, NPU, the prompt's
         //            attention on the NPU, threads (bits 0-7), SRV_FLAGS, the
@@ -2090,6 +2093,9 @@ _start:
         str     x11, [x14]
         ubfx    w11, w10, #25, #1       // the IQ4_XS experts as in a shorter
         ADR_L   x14, wv_iq_no           // run (wave.s)
+        str     x11, [x14]
+        ubfx    w11, w10, #26, #1       // the prompt's last layer for every token
+        ADR_L   x14, pf_all             // (q35.s: pf_layer)
         str     x11, [x14]
         ubfx    w11, w10, #10, #1       // the prompt without the GPU
         ADR_L   x14, gx_none

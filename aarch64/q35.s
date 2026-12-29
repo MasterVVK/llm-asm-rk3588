@@ -33,6 +33,7 @@
         .global q35_validate, dn_step, dn_alloc, q35_gate, q35_rope, q35_shared
         .global g_dn_off, rope_any, q35_prefill, q35_snap, q35_snap_bytes, snp_copy
         .global qp                              // (flow.s)
+        .global pf_all
         .global g_dn_bytes, dn_delta, snp_nodn, dn_dlt, q35_snap_slots, q35_cut
         .global dn_pend, dn_hsrc, dn_rbuf, q35_dn_flush, dnr_bytes, qp_g1
         .global dnb_head_item, qp_gates, dn_gnorm
@@ -1344,6 +1345,8 @@ q35_prefill:
         str     x1, [x28, #QP_ROW]
         ldr     x0, [x27, #D_KIND]              // its DeltaNet on the GPU?
         bl      gn_layer
+        bl      pf_layer                        // the last one: which passes are
+                                                // wanted to their end?
         ldr     x25, [sp, #QF_START]            // pos0 of the pass
         mov     x0, sp                          // several in flight? (flow.s: then
         ADR_L   x1, .Lqp_pass                   // each begins here, with a stack
@@ -1525,7 +1528,13 @@ q35_prefill:
         bl      qsa_pf
         mov     x23, x0
 .Lqp_noqsa:
-        ADR_L   x9, ah_on                       // QSA over an f16 cache: in half
+        ADR_L   x9, pf_skip                     // the last layer: nothing is asked
+        ldr     x9, [x9]                        // for that the rest of the pass
+        cbz     x9, 1f                          // makes, unless a state follows it
+        mov     x0, sp
+        bl      pf_pass
+        cbz     x0, .Lqp_npu_done
+1:      ADR_L   x9, ah_on                       // QSA over an f16 cache: in half
         ldr     x9, [x9]                        // precision (attnh.s)
         cbnz    x9, .Lqp_half
 .Lqp_full:
@@ -1878,6 +1887,9 @@ q35_prefill:
         bl      gpux_alayer                     // GPU: its counts, --gpu-check
         mov     x0, x24                         // the GPU's heads' state back into
         bl      gx_dlend                        // the slots (gxdnh.s)
+        ADR_L   x9, pf_skip                     // the last layer: those of the
+        ldr     x9, [x9]                        // passes that ran to their end
+        cbnz    x9, .Lqp_last
         ldr     x0, [sp, #QF_START]             // the experts of every token
         bl      q35_shift                       // from start (their rows' buffers
         mov     x0, x24                         // from start's rows)
@@ -1926,6 +1938,38 @@ q35_prefill:
 16:     ldr     x0, [sp, #QF_START]
         neg     x0, x0
         bl      q35_shift
+        add     x24, x24, #1
+        b       .Lqp_layer
+.Lqp_last:                                      // (pf_layer) the experts of the pass
+        ADR_L   x23, pf_skip + PF_RUN           // before the snapshot's position,
+1:      ldr     x9, [x23, #PF_N]                // then those of the last one, each as
+        cbz     x9, 2f                          // a run of its own
+        ldr     x9, [x23, #PF_SEL]
+        ADR_L   x10, mr_npu
+        str     x9, [x10]
+        ldr     x9, [sp, #QF_PASS]
+        ldr     x10, [sp, #QF_PASS2]
+        orr     x9, x9, x10
+        ADR_L   x10, nx_go
+        str     x9, [x10]
+        ldr     x0, [x23, #PF_POS]
+        bl      q35_shift
+        mov     x0, x24
+        ldr     x1, [x27, #D_ROUTER]
+        add     x1, x1, x22
+        ldr     x2, [x23, #PF_N]
+        bl      moe_layer_batch
+        ldr     x0, [x23, #PF_N]
+        bl      q4_pf_hy
+        ldr     x0, [x23, #PF_POS]
+        neg     x0, x0
+        bl      q35_shift
+2:      add     x23, x23, #PF_SZ
+        ADR_L   x9, pf_skip + PF_RUN + 2 * PF_SZ
+        cmp     x23, x9
+        b.lo    1b
+        ADR_L   x9, q4_hy_pend                  // (this layer's mixers made them)
+        str     xzr, [x9]
         add     x24, x24, #1
         b       .Lqp_layer
 .Lqp_done:
@@ -2182,7 +2226,17 @@ q35_prefill:
         str     x10, [x9]
         R16     x10, x24, R16_ROUTER, x11
         str     x10, [x9, #16]
-        ADR_L   x9, mr_npu                      // (the tokens from the prompt's
+        ADR_L   x9, pf_skip                     // (the last layer: the pass's own)
+        ldr     x10, [x9]
+        cbz     x10, 20f
+        add     x10, x25, x26
+        cmp     x10, x20
+        mov     x11, #PF_SZ
+        csel    x11, x11, xzr, eq
+        add     x9, x9, x11
+        str     x26, [x9, #(PF_RUN + PF_SEL)]
+        b       21f
+20:     ADR_L   x9, mr_npu                      // (the tokens from the prompt's
         ldr     x10, [x9]                       // first that have them)
         ldr     x11, [sp, #QF_START]
         add     x11, x11, x10
@@ -2234,7 +2288,9 @@ q35_prefill:
         and     x2, x2, #~3                     // (moe_rrest_item chooses again
         mov     x0, x24                         // from a multiple of 4 on)
         bl      me_pass
-23:     ADR_L   x9, fb_npu
+23:
+.Lqp_npu_done:
+        ADR_L   x9, fb_npu
         str     xzr, [x9]
         b       .Lqp_next
 .Lqp_npu_in7:                                   // v7: the attention mixer of the
@@ -2463,6 +2519,70 @@ qp_even:
         ret
 1:      mov     x0, #0
 2:      ret
+
+// void pf_layer(void): q35_prefill comes to a layer (the registers of its loop):
+// pf_skip = 1 in the last one, where the rows of a prompt are wanted only up to their
+// K and V and the indexer's keys. No layer comes after it; what the rest of it makes
+// goes into the streams, and of these an answer begins with the last token's alone
+// (so does one from a snapshot's position). So the pass that ends at the snapshot's
+// position and the last one run to their end, those before them only to the cache:
+// about seven eighths of the layer's attention, dense matmuls and experts are not
+// made in a text of eight passes, and the logits are the same bits. The streams' rows
+// of the other passes stay as the layer before left them; the MTP block's entries are
+// made from them (mtp_prefill), so its drafts may be others, but not the text.
+// Not when the output of every row is wanted: a pass of --mtp-spec, rows of several
+// answers, --head-log, a request with flag bit 26; nor with --gpu, whose jobs are
+// posted by the pass. Leaf, x9-x12.
+        .equ PF_RUN,    16                      // pf_skip's records, a pass each: its
+        .equ PF_POS,    0                       // first position, its tokens (0: none),
+        .equ PF_N,      8                       // those whose experts are chosen on the
+        .equ PF_SEL,    16                      // NPU's logits
+        .equ PF_SZ,     32
+pf_layer:
+        ADR_L   x9, pf_skip
+        str     xzr, [x9]
+        str     xzr, [x9, #(PF_RUN + PF_N)]
+        str     xzr, [x9, #(PF_RUN + PF_SZ + PF_N)]
+        ldr     x10, [x19, #CTX_N_LAYERS]
+        add     x11, x24, #1
+        cmp     x11, x10
+        b.ne    9f
+        ldr     x10, [x19, #CTX_IS_Q4]
+        ldr     x11, [x27, #D_KIND]             // (0: DeltaNet, whose state the whole
+        cmp     x10, #0                         // pass makes)
+        ccmp    x11, #0, #4, ne
+        b.eq    9f
+        ldr     x10, [x9, #8]                   // pf_all
+        .irp    f, qp_g1, jn_on, g_hlog_fd, gx_on
+        ADR_L   x11, \f
+        ldr     x11, [x11]
+        orr     x10, x10, x11
+        .endr
+        cbnz    x10, 9f
+        mov     x10, #1
+        str     x10, [x9]
+9:      ret
+
+// uint64 pf_pass(const void *frame x0) -> x0: 1 when the pass under way in the last
+// layer (x25: its first position, x26: its tokens, x20: the prompt's end) runs to its
+// end: noted in its record, the first one for the pass that ends at the snapshot's
+// position. Leaf, x9-x11.
+pf_pass:
+        ldr     x10, [x0, #QF_CUT]
+        add     x9, x25, x26
+        mov     x0, #0
+        cmp     x9, x20
+        ccmp    x9, x10, #4, ne
+        b.ne    9f
+        ADR_L   x11, pf_skip + PF_RUN
+        cmp     x9, x20
+        mov     x9, #PF_SZ
+        csel    x9, x9, xzr, eq
+        add     x11, x11, x9
+        stp     x25, x26, [x11, #PF_POS]
+        str     xzr, [x11, #PF_SEL]
+        mov     x0, #1
+9:      ret
 
 // void q35_shift(int64 rows x0): the prompt's per-token buffers that the
 // experts, q4_pf_streams and q4_pf_hy index from token 0 (buf_mbx, buf_mbxb,
@@ -5068,6 +5188,9 @@ dn_par:   .skip 64                              // the heads' job (dn_head_item)
 snp:      .skip 32                              // q35_snap_item's slots, snapshot, bytes, restore
 q35_cut:  .skip 16                              // --serve: a snapshot inside the prompt: its
                                                 // position, its buffer (0: none)
+pf_skip:  .skip 8                               // 1: the last layer, only as far as
+pf_all:   .skip 8                               // it is wanted; 1: a request that
+          .skip 2 * PF_SZ                       // wants all of it; pf_layer's records
 qp:       .skip QP_SZ                             // q35_prefill's layer and pass
 qp_ba:    .skip 512 * NPU_BATCH                 // b, a [token][128]
 dnb_kh_t0: .skip 8                              // the pass's first token for dnb_kh_item
