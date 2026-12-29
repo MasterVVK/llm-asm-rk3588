@@ -1022,3 +1022,62 @@
 # over the chats); the same most likely token in 96.86 and 96.83% of the places.
 # The rule set before: at most +0.0010, its error at most 0.0005, their sum with
 # 1.645 errors at most +0.0015.
+
+# 20. A long document's attention on the NPU, --npu-docs <n> (December 29).
+# Past 2048 rows QSA gives every token its blocks of rows. nahot.s takes the
+# picks of a whole pass, counts how many of its n tokens want each block, and
+# the blocks that n / 8 of them want, rounded down ("hot"; the threshold rises
+# when 5632 rows do not hold them all) go to the NPU: q K^T there with fp16
+# outputs, the softmax and each token's other blocks by the threads, P V with
+# fp32 outputs, in groups of 64 tokens; the attention's buffers are 68 MiB (62
+# without). Used for a pass of 128 tokens or more with 1024 hot rows, in a
+# request of at most n tokens, the kept ones counted. In one real document the
+# hot blocks held 92% of the pairs at 4 to 6 thousand rows of context, 80% at
+# 10 to 12 thousand, 70% at 18 to 20 thousand.
+#
+# Speed: 50 documents (texts of many kinds, Russian, English and code), each in
+# parts of 2048 tokens, both ways in one load of the engine (a flag of the
+# request turns the step off), each request once the SoC's sensor read 66 C or
+# less, the engine as it serves. Seconds for all documents of a group:
+#                               tokens   without     with
+#   25 of up to 4096 tokens      75736     538.8    516.2    -4.2%
+#   25 of 4097 to 8192 tokens   154792    1206.4   1111.4    -7.9%
+# By the documents: median -4.5% (from -10.4 to +3.6) and -6.8% (from -13.1 to
+# -2.1). By the parts: the first 0.0 and -0.6% (the logits after it are the same
+# bits in all 53 documents), the second -10.2 and -11.8%, the third -9.8%, the
+# fourth -7.3% (13 documents have one). The hottest place was at 87 C.
+#
+# Accuracy: a talk about each document (two questions, the answers of up to 500
+# tokens), KL from the exact calculation (float64) over the answers' tokens;
+# the answers are the same tokens for both ways, only the reading of the
+# document and of the questions differs. The rule set before: at most +0.0010,
+# the error at most 0.0005, their sum with 1.645 errors at most +0.0015; the
+# error is taken over the documents; their number is set by the spread of the
+# first 15 of a group, seen without the mean (25 were enough for the first
+# group, 28 wanted for the second: three added). The groups go by the length of
+# the first request, a document with its first question.
+#   up to 4096 tokens   25 documents  24365 tokens   0.0195 without, 0.0193 with
+#                       the difference -0.00015 +- 0.00019, nearer with it in 14
+#   4097 to 8192        28 documents  27854 tokens   0.0183 without, 0.0176 with
+#                       the difference -0.00075 +- 0.00035, nearer with it in 19
+# Both pass: not worse; more accurate is not claimed. Of the answers' tokens
+# 2598 (10.7%) of the first group lay past row 4096 and 1213 (4.4%) of the
+# second past row 8192. No first request longer than 8192 tokens was measured:
+# hence the bound. It counts the tokens of a request; rows kept from a shorter
+# prompt stay as they are. The second questions were 32 to 42 tokens long: a
+# later message of 128 tokens or more in such a talk would take the step too,
+# and that was not measured.
+
+# 21. Two smaller changes of the same days.
+# The softmax weights that the NPU reads leave the caches in one sweep before a
+# job is queued, not line by line after each write. And where a tile of a
+# prompt's matmul has a multiple of 64 rows, four more are taken (128 -> 132,
+# 256 -> 260), so that the planes of its input and output no longer lie a power
+# of two apart. Prompts read in passes of about 249 to 256 tokens, medians of
+# eight rounds, the logits the same bits:
+#   2048 tokens   12.315 -> 12.096 s   -2.2%
+#   1536 tokens    9.502 ->  9.295 s   -2.3%
+#   1024 tokens    6.863 ->  6.694 s   -2.7%
+# The server cuts ordinary questions into passes of 224 to 244 tokens, and those
+# do not change: twelve such questions were read in 98.4 and then 97.9 s
+# (-0.6%), which is within the spread of such a measurement.

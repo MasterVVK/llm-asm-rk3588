@@ -979,6 +979,21 @@ Whole questions, in seconds until the first token, medians of six, no clock rais
 
 **The logits are not the same bits**, since the NPU takes its operands in fp16. Over 90 chats with questions of 1,100 to 2,048 tokens no difference in accuracy was found: the KL from the exact calculation is 0.0215 instead of 0.0216 (the difference is −0.0001 ± 0.0004), with the same most likely token in 96.83% of the places instead of 96.86%. Single words of an answer can differ.
 
+### A long document's attention on the NPU (`--npu-docs <n>`)
+
+Past 2,048 rows QSA chooses for each token the blocks of rows that it attends to, and `--npu-att` alone leaves that attention to the threads. With `--npu-docs <n>` beside it, the blocks that about an eighth of a pass's tokens want (the threshold rises when more than 5,632 rows pass it) go to the NPU: the scores come back in fp16, the sums over the values in fp32, and the threads make the softmax and each token's other blocks (`nahot.s`). It is used in requests of at most n tokens, the kept ones counted, for passes of 128 tokens or more that have at least 1,024 such rows; a longer request is read as without the option. The attention's buffers on the NPU grow from 62 to 68 MiB.
+
+Fifty documents, each read both ways in one load of the engine, each request once the SoC has cooled to 66 °C, seconds for all of them (`results/npu-prompt.txt` §20):
+
+| Documents | Tokens | `--npu-att` alone | with `--npu-docs` | |
+|---|---:|---:|---:|---:|
+| 25 of up to 4,096 tokens | 75,736 | 538.8 | 516.2 | −4.2% |
+| 25 of 4,097 to 8,192 tokens | 154,792 | 1206.4 | 1111.4 | −7.9% |
+
+A document's first 2,048 tokens are read alike and gave the same bits in all 53 documents measured; the parts after them took 7.3 to 11.8% less time, by group and part.
+
+**Both groups pass the accuracy rule set before the measurement** (the KL from the exact calculation may grow by 0.0010 at most, known to 0.0005): with the document read each way, the KL over the tokens of two answers about it is 0.0193 instead of 0.0195 for the 25 documents of up to 4,096 tokens (−0.00015 ± 0.00019, the error taken over the documents) and 0.0176 instead of 0.0183 for the 28 longer ones (−0.00075 ± 0.00035). That is "not worse", not a claim of more accuracy. The groups go by the first request, a document with its first question: none longer than 8,192 tokens was measured, so that is the n to give; 10.7% of the answers' tokens in the first group lay past row 4,096 and 4.4% in the second past row 8,192. The bound counts the tokens of a request: rows that a talk keeps from a shorter prompt stay as they were computed. The second questions were 32 to 42 tokens long; a later message of 128 tokens or more in such a talk would take the step too, and that was not measured.
+
 ## Build and run
 
 ```bash
