@@ -69,7 +69,7 @@
         .equ SRV_ONE,   22                      // that of a prompt read in parts of so many
                                                 // tokens, one a request
         .equ SRV_JOIN,  23                      // that of an answer beside others (joint.s)
-        .equ SRV_FLAGS, 24                      // the bits of the flags that are in use
+        .equ SRV_FLAGS, 25                      // the bits of the flags that are in use
         .equ SRV_OUT,   4096                    // a token frame: ID, length, bytes
         .equ ROWS_KEPT, 512                     // rows_back: these tokens' rows stay
 
@@ -345,8 +345,9 @@ _start:
         ADR_L   x1, na_opt
         str     x0, [x1]
         b       .Lnext
-.Lopt_npudoc:                           // nahot.s: and past QSA's budget
-        mov     x0, #1
+.Lopt_npudoc: NEXT_ARG x0               // nahot.s: and past QSA's budget, in a
+        bl      parse_u64               // prompt of so many tokens at most
+        cbz     x0, .Lusage
         ADR_L   x1, nh_opt
         str     x0, [x1]
         b       .Lnext
@@ -882,6 +883,8 @@ _start:
         bl      sys_clock_ns
         str     x0, [x24, #O_T0]
 .Lprompt:
+        ADR_L   x9, nh_len              // (all of its tokens, also those that are
+        str     x23, [x9]               // there or come in a later part)
 39:     bl      gd_count0               // (--gpu-direct: its report's counts)
         mov     x26, #0
         ldr     x0, [x24, #O_START]     // --serve: the last prompt once more: the
@@ -1910,7 +1913,9 @@ _start:
         //            between the board can cool down. Of a text that goes on from a
         //            talk's first k tokens the part may end before those: then it is
         //            sent whole, or from the tokens that the talk has now (error 4).
-        //            An engine with --batch 1 reads all of it at once
+        //            An engine with --batch 1 reads all of it at once; bit 24:
+        //            the prompt's attention past QSA's budget is the threads',
+        //            whatever --npu-docs says
         //   ready    0xfffffffc (0xfffffffd: frames without what the talks
         //            hold), vocabulary, KV length, NPU, the prompt's
         //            attention on the NPU, threads (bits 0-7), SRV_FLAGS, the
@@ -2078,7 +2083,10 @@ _start:
         csel    w12, w12, w14, ls
         ubfx    w13, w10, #8, #1
         ubfx    w15, w10, #9, #1
-1:      ubfx    w11, w10, #10, #1       // the prompt without the GPU
+1:      ubfx    w11, w10, #24, #1       // the prompt without nahot.s
+        ADR_L   x14, nh_skip
+        str     x11, [x14]
+        ubfx    w11, w10, #10, #1       // the prompt without the GPU
         ADR_L   x14, gx_none
         str     x11, [x14]
         ubfx    w11, w10, #11, #1       // --head-pq unless bit 11 with it
@@ -4031,7 +4039,8 @@ msg_usage:
         .ascii "  --npu-min <n>        Qwen3.6/Qwen4 with --npu: prompts of fewer tokens on the CPU (default 34)\n"
         .ascii "  --npu-att            Qwen4 with --npu: a prompt's attention, up to 2048 rows, on the NPU;\n"
         .ascii "                       other last bits than the threads'\n"
-        .ascii "  --npu-docs           With --npu-att: past 2048 rows too, the blocks that many tokens want there\n"
+        .ascii "  --npu-docs <n>       With --npu-att: past 2048 rows too, the blocks that many tokens want there, in prompts\n"
+        .ascii "                       of n tokens at most (all of them, also those that are kept); longer ones as without it\n"
         .ascii "  --gpu                The prompt's experts with the most tokens on the Mali-G610 (Q4_K or IQ4_XS gate/up, Q4_K\n"
         .ascii "                       or Q5_K down; without the kernels empty dispatches run and those experts stay on the CPU)\n"
         .ascii "  --gpu-direct         The Mali-G610 as one more worker for the prompt's experts (Q4_K gate/up, Q4_K or Q5_K\n"

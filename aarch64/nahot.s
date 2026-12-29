@@ -30,6 +30,9 @@
 // The pass's own blocks are never hot: a token's incomplete block has to be the
 // last one of its list (ah_sm_item).
 //
+// A prompt of more tokens than --npu-docs says is read as without it, from its
+// first token on, and so is one whose request has flag bit 24.
+//
 // A task has all kernels of a kv head and NH_PT positions (or a part of them of
 // P V), and each core a third of the tasks: so K and V are read once a job.
 // ============================================================================
@@ -68,7 +71,7 @@
         .endif
 
         .text
-        .global nh_opt, nh_init, nh_pass, nh_report
+        .global nh_opt, nh_len, nh_skip, nh_init, nh_pass, nh_report
 
 // uint64 nh_init(void) -> x0: bytes that the NPU's buffer needs for it, 0 without
 // --npu-docs or room for its lists, or in a context that never gets past the budget
@@ -136,6 +139,15 @@ nh_pass:
         stp     x23, x24, [sp, #48]
         stp     x25, x26, [sp, #64]
         stp     x27, x28, [sp, #80]
+        ADR_L   x9, nh_skip             // (this request without it)
+        ldr     x9, [x9]
+        cbnz    x9, 7f
+        ADR_L   x9, nh_len              // (a prompt longer than --npu-docs says:
+        ldr     x9, [x9]                // all of it as without the option)
+        ADR_L   x10, nh_opt
+        ldr     x10, [x10]
+        cmp     x9, x10
+        b.hi    7f
         ADR_L   x9, nh_on
         ldr     x9, [x9]
         cbz     x9, 7f
@@ -1432,5 +1444,7 @@ nh_bm:  .skip 8                         // its tokens' block bits;
 nh_ct:  .skip 8                         // how many want a block,
 nh_hb:  .skip 8                         // the hot ones' bits
 nh_cnt: .skip 32                        // passes, their rows, rows x hot rows
-nh_opt: .skip 8                         // --npu-docs
+nh_opt: .skip 8                         // --npu-docs: a prompt's tokens at most
+nh_len: .skip 8                         // the tokens of the prompt that is read
+nh_skip: .skip 8                        // a request's flag bit 24
 nh_on:  .skip 8
