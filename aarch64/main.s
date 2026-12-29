@@ -1914,8 +1914,8 @@ _start:
         //            talk's first k tokens the part may end before those: then it is
         //            sent whole, or from the tokens that the talk has now (error 4).
         //            An engine with --batch 1 reads all of it at once; bit 24:
-        //            the prompt's attention past QSA's budget is the threads',
-        //            whatever --npu-docs says
+        //            the prompt's attention past QSA's budget goes as without
+        //            --npu-docs, whatever that says
         //   ready    0xfffffffc (0xfffffffd: frames without what the talks
         //            hold), vocabulary, KV length, NPU, the prompt's
         //            attention on the NPU, threads (bits 0-7), SRV_FLAGS, the

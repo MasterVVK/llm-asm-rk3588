@@ -31,7 +31,9 @@
 // last one of its list (ah_sm_item).
 //
 // A prompt of more tokens than --npu-docs says is read as without it, from its
-// first token on, and so is one whose request has flag bit 24.
+// first token on, and so is one whose request has flag bit 24. The tokens are
+// those of the request: rows that a talk, a typed beginning or a document's file
+// keeps from a shorter prompt stay as they were computed.
 //
 // A task has all kernels of a kv head and NH_PT positions (or a part of them of
 // P V), and each core a third of the tasks: so K and V are read once a job.
