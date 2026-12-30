@@ -125,6 +125,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -566,6 +567,7 @@ class Turn:
     def __init__(self, engine):
         self.lock, self.has, self.go, self.count = engine.lock, False, Going(), engine.count
         self.read = 0           # tokens of a long prompt that are read so far (--wait-note says it)
+        self.waits = None       # and what the request waits for while it has the turn, if for anything
 
     def __enter__(self):
         self.lock.acquire()
@@ -897,6 +899,7 @@ class Engine:
         hot_s, hot_c = 0, 0                     # --hot-clock: the seconds of reading in the lower clocks, and the most degrees
         while True:
             until = time.monotonic() + theirs   # (after a part of a long text: the others' answers go on)
+            turn.waits = "a place beside the others"
             with self.count:
                 while self.beside and not self.leaving and (left := until - time.monotonic()) > 0:
                     self.count.wait(min(left, 0.5))
@@ -910,6 +913,7 @@ class Engine:
                         raise ClientLeft()
             t0 = time.monotonic()               # (that wait is not one for the board, which may be hot after it)
             part, low = self.a_part(), 0        # low: which lowering of the clocks this part is read in
+            turn.waits = "the board to cool down" if self.cool_to and not typed else None
             while self.cool_to and not typed:
                 if client and has_left(client):
                     raise ClientLeft()
@@ -920,6 +924,7 @@ class Engine:
                     break
                 time.sleep(0.2)
             waited += time.monotonic() - t0
+            turn.waits = None
             if low:
                 turn.low, hot_c = low, max(hot_c, degrees)
             hot = low
@@ -1687,7 +1692,8 @@ class Output:
 
 class Arrives(io.RawIOBase):
     """What a client sends: each read within the connection's timeout, and all of a request, its body too, within that as
-    well. A client that sends a byte now and then would else keep its connection, one of CLIENTS_MOST, as long as it likes."""
+    well, from its first bytes on. A client that sends a byte now and then would else keep its connection, one of CLIENTS_MOST,
+    as long as it likes."""
 
     def __init__(self, handler):
         self.handler = handler
@@ -1697,12 +1703,15 @@ class Arrives(io.RawIOBase):
 
     def readinto(self, b):
         h = self.handler
-        left = h.until - time.monotonic()
+        left = h.timeout if h.until is None else h.until - time.monotonic()
         if left <= 0:
             raise socket.timeout("the request has not come in %d s" % h.timeout)
         try:
             h.connection.settimeout(min(h.timeout, left))
-            return h.connection.recv_into(b)
+            n = h.connection.recv_into(b)
+            if h.until is None:     # (its first bytes: a kept connection's silence before them is not the request's)
+                h.until = time.monotonic() + h.timeout
+            return n
         finally:
             with contextlib.suppress(OSError):
                 h.connection.settimeout(h.timeout)
@@ -1717,7 +1726,7 @@ class Handler(BaseHTTPRequestHandler):
     early = False                   # --wait-note: the stream's headers went out before its first token
     notes = None                    # and the thread that writes a comment line now and then, with what ends it
     at = None                       # the request's Turn, once it has it
-    until = math.inf                # when all of the request that is being read has to be there (Arrives)
+    until = None                    # when all of the request that is being read has to be there (Arrives; None: none of it has come)
 
     def setup(self):
         super().setup()
@@ -1725,7 +1734,7 @@ class Handler(BaseHTTPRequestHandler):
         self.rfile = io.BufferedReader(Arrives(self))
 
     def handle_one_request(self):
-        self.until = time.monotonic() + self.timeout
+        self.until = None
         super().handle_one_request()
 
     def log_message(self, fmt, *args):
@@ -1832,7 +1841,7 @@ class Handler(BaseHTTPRequestHandler):
                     {"id": cfg.name, "object": "model", "created": cfg.started, "owned_by": "llm-asm"}]})
         elif self.path.startswith("/v1/models/"):
             if self.authorized():
-                if self.path[len("/v1/models/"):] == cfg.name:
+                if urllib.parse.unquote(self.path[len("/v1/models/"):]) == cfg.name:
                     self.send_json(200, {"id": cfg.name, "object": "model", "created": cfg.started, "owned_by": "llm-asm"})
                 else:
                     self.error(404, "no such model", ecode="model_not_found")
@@ -1847,6 +1856,10 @@ class Handler(BaseHTTPRequestHandler):
         own requests. Those that a proxy hands on from others are not among them, nor those of pages in a browser here."""
         if not self.server.engine.documents:
             self.refuse(404, "no such endpoint")
+            return False
+        origin = self.headers.get("Origin")
+        if self.server.cfg.cors and origin and not self.page(origin):      # (as for chats: the key does not make a page listed)
+            self.refuse(403, "pages of this origin may not ask here (--cors)", "permission_error")
             return False
         key = self.server.cfg.docs_key
         if key:
@@ -2032,8 +2045,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self.start_stream(rid, created, kind, False):
                 return
             self.early, over = True, threading.Event()
-            self.notes = over, threading.Thread(target=self.wait_notes, args=(cfg.wait_note, over, len(text)), daemon=True)
-            self.notes[1].start()
+            notes = threading.Thread(target=self.wait_notes, args=(cfg.wait_note, over, len(text)), daemon=True)
+            with contextlib.suppress(RuntimeError):     # (no thread to be had: the stream goes without its lines)
+                notes.start()
+                self.notes = over, notes
         eng.comes()
         with Turn(eng) as turn:
             self.at = turn
@@ -2175,8 +2190,15 @@ class Handler(BaseHTTPRequestHandler):
         t0 = time.monotonic()
         while not over.wait(every):
             turn = self.at
-            line = ": reading %d of some %d, %d s\n\n" % (turn.read, chars // 3, time.monotonic() - t0) if turn and turn.has else \
-                ": waiting for its turn, %d s\n\n" % (time.monotonic() - t0)
+            s = time.monotonic() - t0
+            if not (turn and turn.has):
+                line = ": waiting for its turn, %d s\n\n" % s
+            elif turn.waits:
+                line = ": waiting for %s, %d s\n\n" % (turn.waits, s)
+            elif turn.read:         # (known after each part of a long text that is read in parts)
+                line = ": reading %d of some %d tokens, %d s\n\n" % (turn.read, max(chars // 3, turn.read), s)
+            else:
+                line = ": reading, %d s\n\n" % s
             try:
                 room = select.poll()
                 room.register(self.connection, select.POLLOUT)
@@ -2221,6 +2243,7 @@ class Handler(BaseHTTPRequestHandler):
             if not room.poll(0):
                 t0 = time.monotonic()
                 if not room.poll(max(self.timeout - self.slow, 0) * 1000):
+                    self.slow = self.timeout    # (and nothing more is waited for: what follows this event neither)
                     return False
                 self.slow += time.monotonic() - t0
             self.wfile.write(b)
@@ -2384,6 +2407,8 @@ def main():
     cfg = ap.parse_args()
     if not 0 <= cfg.keep_script < float("inf"):
         ap.error("--keep-script: 0 or a positive number")
+    if not (cfg.wait_note == 0 or 0.001 <= cfg.wait_note <= 3600):      # (nan is neither)
+        ap.error("--wait-note: 0.001 to 3600 seconds, or 0 for none")
     if not 1 <= cfg.together <= 8 or cfg.together > 1 and cfg.talks <= cfg.together:
         ap.error("--together: 1 to 8, and --talks more than that")
     if cfg.cool and not 20 <= cfg.cool <= 110:
