@@ -2537,9 +2537,10 @@ qp_even:
 // made from them (mtp_prefill), so its drafts may be others, but not the text.
 // Not when the output of every row is wanted: a pass of --mtp-spec, rows of several
 // answers, --head-log, a request with flag bit 26; nor with --gpu, whose jobs are
-// posted by the pass; nor when the NPU has room for experts (--npu-mem), as nx_select
-// takes those with the most tokens of a run, and of a pass they are others. Leaf,
-// x9-x12.
+// posted by the pass; nor when the NPU may get experts of the layer (npux.s: it has
+// their block, and they are not all the GPU's and the threads', gd_own), as nx_select
+// takes those with the most tokens of a run, and of a pass they are others. Called
+// after gd_layer. x0, x1, x9-x12.
         .equ PF_CPU,    16                      // (pf_skip) 1: a pass ran on the CPU
         .equ PF_RUN,    24                      // pf_skip's records, a pass each: its
         .equ PF_POS,    0                       // first position, its tokens (0: none),
@@ -2547,6 +2548,7 @@ qp_even:
         .equ PF_SEL,    16                      // NPU's logits
         .equ PF_SZ,     32
 pf_layer:
+        stp     x29, x30, [sp, #-16]!
         ADR_L   x9, pf_skip
         str     xzr, [x9]
         str     xzr, [x9, #PF_CPU]
@@ -2562,15 +2564,23 @@ pf_layer:
         ccmp    x11, #0, #4, ne
         b.eq    9f
         ldr     x10, [x9, #8]                   // pf_all
-        .irp    f, qp_g1, jn_on, g_hlog_fd, gx_on, nx_st
+        .irp    f, qp_g1, jn_on, g_hlog_fd, gx_on
         ADR_L   x11, \f
         ldr     x11, [x11]
         orr     x10, x10, x11
         .endr
         cbnz    x10, 9f
-        mov     x10, #1
+        ADR_L   x11, nx_st
+        ldr     x11, [x11]
+        cbz     x11, 1f
+        mov     x0, x24
+        bl      gd_own
+        cbz     x0, 9f
+        ADR_L   x9, pf_skip
+1:      mov     x10, #1
         str     x10, [x9]
-9:      ret
+9:      ldp     x29, x30, [sp], #16
+        ret
 
 // uint64 pf_pass(const void *frame x0) -> x0: 1 when the pass under way in the last
 // layer (x25: its first position, x26: its tokens, x20: the prompt's end) runs to its
