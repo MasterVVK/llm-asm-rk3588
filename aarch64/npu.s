@@ -122,6 +122,8 @@
 
         .equ NB_N,      5
         .equ NPU_MAX_DOM, 16                    // domains of the driver
+        .equ NPU_VER_DOMAINS, 0x000906          // from 0.9.6 on: rknpu_mem_create and
+                                                // rknpu_submit have iommu_domain_id
         .equ NPU_DOM_MIB, 4032                  // device addresses of a domain
                                                 // (21 buffers of 192 MiB fit)
         .equ NPU_MEM_SPARE, 1024                // MiB left to the system (and to
@@ -321,8 +323,20 @@
         .global npu_ring_ns, npu_rcnt
         .endif
 
+// The two calls that look for the driver. Weak, as gpu.s's: a test build can
+// link a stand-in for the driver in their place; they clobber what a function
+// call may (x0-x18).
+        .weak   npu_sys_openat, npu_sys_ioctl
+npu_sys_openat:
+        SYSCALL SYS_openat
+        ret
+npu_sys_ioctl:
+        SYSCALL SYS_ioctl
+        ret
+
 // int npu_open(void) -> 0 and npu_fd = the render node of the rknpu driver,
-// else -1
+// else -1, or -2 when a node could not be opened for want of rights
+// (npu_denied: the first such, 28 .. 35 for renderD128 .. 135)
 npu_open:
         stp     x29, x30, [sp, #-112]!
         stp     x19, x20, [sp, #16]
@@ -340,8 +354,17 @@ npu_open:
         mov     x0, #AT_FDCWD
         ldr     x2, =O_RDWR_CLOEXEC
         mov     x3, #0
-        SYSCALL SYS_openat
-        tbnz    x0, #63, 7f
+        bl      npu_sys_openat
+        tbz     x0, #63, .Lnp_fd
+        cmn     x0, #13                 // EACCES, or EPERM: the node is there,
+        ccmn    x0, #1, #4, ne          // this user may not open it
+        b.ne    7f
+        ADR_L   x1, npu_denied
+        ldr     x2, [x1]
+        cbnz    x2, 7f
+        str     x19, [x1]
+        b       7f
+.Lnp_fd:
         mov     x20, x0
         add     x2, sp, #32             // struct drm_version, name into sp + 96
         stp     xzr, xzr, [x2]
@@ -353,7 +376,7 @@ npu_open:
         add     x4, sp, #96
         stp     x3, x4, [x2, #16]       // name_len, name
         ldr     x1, =DRM_IOC_VERSION
-        SYSCALL SYS_ioctl
+        bl      npu_sys_ioctl
         cbnz    x0, 6f
         ldr     x3, [sp, #48]           // name_len
         cmp     x3, #5
@@ -365,6 +388,13 @@ npu_open:
         ldrb    w3, [sp, #100]
         cmp     w3, #'u'
         b.ne    6f
+        ldp     w3, w4, [sp, #32]       // the driver's version: major, minor,
+        ldr     w5, [sp, #40]           // patch level, a byte each
+        lsl     x3, x3, #16
+        orr     x3, x3, x4, lsl #8
+        orr     x3, x3, x5
+        ADR_L   x1, npu_drv_ver
+        str     x3, [x1]
         ADR_L   x1, npu_fd
         str     x20, [x1]
         mov     x0, #0
@@ -374,8 +404,47 @@ npu_open:
 7:      add     x19, x19, #1
         b       1b
 8:      mov     x0, #-1
+        ADR_L   x1, npu_denied
+        ldr     x1, [x1]
+        cbz     x1, 9f
+        mov     x0, #-2
 9:      ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #112
+        ret
+
+// void npu_old_driver(void): the line of a driver before NPU_VER_DOMAINS, and
+// one domain from here on (npu_dom_max)
+npu_old_driver:
+        stp     x29, x30, [sp, #-32]!
+        str     x19, [sp, #16]
+        ADR_L   x9, npu_drv_ver
+        ldr     x19, [x9]
+        mov     x0, #2
+        ADR_L   x1, msg_npu_old1
+        bl      write_cstr
+        mov     x0, #2
+        lsr     x1, x19, #16
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_npu_dot
+        bl      write_cstr
+        mov     x0, #2
+        ubfx    x1, x19, #8, #8
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_npu_dot
+        bl      write_cstr
+        mov     x0, #2
+        and     x1, x19, #0xff
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_npu_old2
+        bl      write_cstr
+        ADR_L   x9, npu_dom_max
+        mov     x10, #1
+        str     x10, [x9]
+        ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
         ret
 
 // int npu_alloc(uint64 size x0, uint32 flags x1, desc *d x2, uint32 domain x3)
@@ -779,8 +848,9 @@ npu_ring_lay:
 
 // int npu_init(uint64 B x0, uint64 n x1) -> 0 when the NPU takes the batched
 // prompt's matmuls, else 1 (no rknpu device), 2 (not Qwen3, v6 or v7, or sizes
-// the tiles do not fit), 3 (driver buffers) or 4 (the fp16 weights and
-// NPU_MEM_SPARE exceed the available memory). n: the prompt's tokens, whose
+// the tiles do not fit), 3 (driver buffers), 4 (the fp16 weights and
+// NPU_MEM_SPARE exceed the available memory) or 5 (a render node that this
+// user may not open). n: the prompt's tokens, whose
 // attention runs there too when its buffers fit the memory (npa_setup). B:
 // the tokens of the prompt's largest pass; K is split
 // for tiles of NPU_GOOD_TILE tokens, or of B where that is fewer (a short
@@ -827,7 +897,17 @@ npu_init:
         bl      npu_open
         mov     x1, x0
         mov     x0, #1
+        cmn     x1, #2                  // a node without rights: 5
+        mov     x9, #5
+        csel    x0, x9, x0, eq
         cbnz    x1, .Lni_fail
+        ADR_L   x9, npu_drv_ver         // a driver before 0.9.6 has one IOMMU
+        ldr     x9, [x9]                // domain, whatever a buffer or a job
+        mov     x10, #NPU_VER_DOMAINS   // names: only the first is used
+        cmp     x9, x10
+        b.hs    .Lni_ver
+        bl      npu_old_driver
+.Lni_ver:
         ldr     x0, [x19, #CTX_IS_MOE]  // matmuls of a layer: Q/K/V, O, gate/up
         ldr     x2, [x19, #CTX_IS_HYB]  // and down, or with experts Q/K/V and O
         cmp     x0, #0                  // (the experts stay on the threads); v6:
@@ -1130,7 +1210,9 @@ npu_init:
         cmp     x10, x25
         b.lo    2b
         mov     x24, #0                 // domain
-3:      cmp     x24, #NPU_MAX_DOM
+3:      ADR_L   x9, npu_dom_max
+        ldr     x9, [x9]
+        cmp     x24, x9
         b.hs    .Lni_buf
         mov     x0, x24
         bl      npu_dom_open
@@ -1542,6 +1624,21 @@ npu_init:
         mov     x0, #2
         ADR_L   x1, msg_npu_off
         bl      write_cstr
+        cmp     x19, #5
+        b.ne    .Lni_why
+        ADR_L   x9, npu_denied          // the node's number into the line
+        ldr     x9, [x9]
+        mov     x10, #10
+        udiv    x11, x9, x10
+        msub    x12, x11, x10, x9
+        add     w11, w11, #'0'
+        add     w12, w12, #'0'
+        ADR_L   x1, msg_npu_why5n
+        strb    w11, [x1]
+        strb    w12, [x1, #1]
+        ADR_L   x1, msg_npu_why5
+        b       1f
+.Lni_why:
         ADR_L   x1, msg_npu_why1
         cmp     x19, #2
         b.lo    1f
@@ -5733,6 +5830,10 @@ msg_npu_mtp2: .asciz " MiB of fp16 weights\n"
 msg_npu_r4:  .asciz " MiB\n"
 msg_npu_off: .asciz "[asm-llm] npu    : off ("
 msg_npu_why1: .asciz "no rknpu device)\n"
+msg_npu_old1: .asciz "[asm-llm] npu    : rknpu driver "
+msg_npu_dot:  .asciz "."
+msg_npu_old2: .ascii " is older than 0.9.6: it has one IOMMU domain, about 4 GiB of fp16 weights; the other "
+              .asciz "domains are left out, and a model that needs them runs without the NPU. Not tried with such a driver.\n"
 msg_npu_why2: .asciz "Qwen3 models only)\n"
 msg_npu_why3: .asciz "driver buffers)\n"
 msg_npu_why4: .asciz "not enough free memory for the fp16 weights)\n"
@@ -5758,6 +5859,11 @@ npu_wti: .byte  WTI_PROJ, WTI_O, WTI_SH, WTI_SH, WTI_PROJ // g_wt's entry of a
 
         .data
 npu_path: .asciz "/dev/dri/renderD128"
+npu_dom_max: .quad NPU_MAX_DOM          // domains the driver has (npu_old_driver: 1)
+msg_npu_why5: .ascii "no rights to open /dev/dri/renderD1"
+msg_npu_why5n: .ascii "28"
+        .ascii ": if that is the NPU's node, add this user to the node's group (ls -l shows it, "
+        .asciz "often render or video) or run as root)\n"
         .balign 8
 npu_heap_fd: .quad -1                   // the system dma-heap while npu_init runs
 
@@ -5779,6 +5885,8 @@ npu_nmm:   .skip 8                      // matmuls of a layer there: 4, 2 with e
                                         // 9 in v7 (4 not in the block: 0's place)
 npu_io:    .skip NPU_SLOTS * NB_N * 8   // sizes of the buffers of slot 0, 1 .. (as NB_IN ..)
 npu_ndom:  .skip 8                      // domains in use
+npu_drv_ver: .skip 8                    // npu_open: major << 16 | minor << 8 | patch level
+npu_denied: .skip 8                     // npu_open: the first node without rights, or 0
 npu_ldom:  .skip MAX_LAYERS + 2         // domain of each layer, 0 of PLE's block
                                         // and of the MTP block's
 npu_wa_list: .skip MAX_LAYERS           // layers without weight buffers yet
