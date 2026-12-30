@@ -2843,11 +2843,18 @@ pr_part:
         cmp     x9, x10
         b.ls    9f
         add     x19, x4, x11            // the part's end
+        add     x9, x19, x11            // while it runs the asker goes on to the
+        cmp     x9, x23                 // rows of the next part (q4.s)
+        csel    x9, x9, x23, lo
+        ADR_L   x10, q4ask_to
+        str     x9, [x10]
         ldr     x0, [x25, #CTX_BUF_PROMPT]
         mov     x1, x19
         mov     x2, #0                  // no logits
         ldr     x3, [x24, #O_BATCH]
         bl      q35_prefill
+        ADR_L   x10, q4ask_to
+        str     xzr, [x10]
         str     x19, [x24, #O_START]
         ADR_L   x9, q35_cut             // a snapshot at that very place (one
         ldp     x9, x1, [x9]            // before it q35_prefill took)

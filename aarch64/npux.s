@@ -44,6 +44,7 @@
         .text
         .global nx_init, nx_bytes, nx_select, nx_run, nx_sel, nx_go, nx_ready
         .global nx_fewer
+        .global nx_st                           // (its first word, NXS_ON: q35.s)
         .global nx_plan, nx_ahead, nx_hf, nx_half, nx_half_item
         .global nx_planned, nx_slot, nx_cnt
         .global nx_cold                         // (gxdirect.s)

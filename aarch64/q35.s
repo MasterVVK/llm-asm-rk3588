@@ -1069,10 +1069,13 @@ q35_prefill:
         mov     x0, x20                         // (the GPU's copy of V: none)
         bl      ga_run
         ldr     x0, [sp, #QF_TOKS]
-        mov     x1, x20                         // v7: the n-gram table's rows
-        ldr     x2, [sp, #QF_START]             // of the prompt asked for by a
-        ADR_L   x9, jn_on                       // thread of their own (joint.s has
-        ldr     x9, [x9]                        // asked for its tokens')
+        ADR_L   x9, q4ask_to                    // v7: the n-gram table's rows
+        ldr     x1, [x9]                        // of the prompt asked for by a
+        cmp     x1, x20                         // thread of their own, of a part
+        csel    x1, x1, x20, hi                 // those of the next one too
+        ldr     x2, [sp, #QF_START]             // (joint.s has asked for its
+        ADR_L   x9, jn_on                       // tokens')
+        ldr     x9, [x9]
         cmp     x9, #0
         csel    x0, x0, xzr, eq
         bl      q4_pf_ple_prefetch
@@ -2226,9 +2229,11 @@ q35_prefill:
         str     x10, [x9]
         R16     x10, x24, R16_ROUTER, x11
         str     x10, [x9, #16]
-        ADR_L   x9, pf_skip                     // (the last layer: the pass's own)
-        ldr     x10, [x9]
-        cbz     x10, 20f
+        ADR_L   x9, pf_skip                     // (the last layer: the pass's own,
+        ldr     x10, [x9]                       // if they count: as at 20, none
+        cbz     x10, 20f                        // after a pass on the CPU)
+        ldr     x10, [x9, #PF_CPU]
+        cbnz    x10, 21f
         add     x10, x25, x26
         cmp     x10, x20
         mov     x11, #PF_SZ
@@ -2532,8 +2537,11 @@ qp_even:
 // made from them (mtp_prefill), so its drafts may be others, but not the text.
 // Not when the output of every row is wanted: a pass of --mtp-spec, rows of several
 // answers, --head-log, a request with flag bit 26; nor with --gpu, whose jobs are
-// posted by the pass. Leaf, x9-x12.
-        .equ PF_RUN,    16                      // pf_skip's records, a pass each: its
+// posted by the pass; nor when the NPU has room for experts (--npu-mem), as nx_select
+// takes those with the most tokens of a run, and of a pass they are others. Leaf,
+// x9-x12.
+        .equ PF_CPU,    16                      // (pf_skip) 1: a pass ran on the CPU
+        .equ PF_RUN,    24                      // pf_skip's records, a pass each: its
         .equ PF_POS,    0                       // first position, its tokens (0: none),
         .equ PF_N,      8                       // those whose experts are chosen on the
         .equ PF_SEL,    16                      // NPU's logits
@@ -2541,6 +2549,7 @@ qp_even:
 pf_layer:
         ADR_L   x9, pf_skip
         str     xzr, [x9]
+        str     xzr, [x9, #PF_CPU]
         str     xzr, [x9, #(PF_RUN + PF_N)]
         str     xzr, [x9, #(PF_RUN + PF_SZ + PF_N)]
         ldr     x10, [x19, #CTX_N_LAYERS]
@@ -2553,7 +2562,7 @@ pf_layer:
         ccmp    x11, #0, #4, ne
         b.eq    9f
         ldr     x10, [x9, #8]                   // pf_all
-        .irp    f, qp_g1, jn_on, g_hlog_fd, gx_on
+        .irp    f, qp_g1, jn_on, g_hlog_fd, gx_on, nx_st
         ADR_L   x11, \f
         ldr     x11, [x11]
         orr     x10, x10, x11
@@ -2568,7 +2577,13 @@ pf_layer:
 // end: noted in its record, the first one for the pass that ends at the snapshot's
 // position. Leaf, x9-x11.
 pf_pass:
-        ldr     x10, [x0, #QF_CUT]
+        ADR_L   x9, fb_npu
+        ldr     x9, [x9]
+        ADR_L   x11, pf_skip
+        cbnz    x9, 1f
+        mov     x9, #1
+        str     x9, [x11, #PF_CPU]
+1:      ldr     x10, [x0, #QF_CUT]
         add     x9, x25, x26
         mov     x0, #0
         cmp     x9, x20
@@ -5190,7 +5205,7 @@ q35_cut:  .skip 16                              // --serve: a snapshot inside th
                                                 // position, its buffer (0: none)
 pf_skip:  .skip 8                               // 1: the last layer, only as far as
 pf_all:   .skip 8                               // it is wanted; 1: a request that
-          .skip 2 * PF_SZ                       // wants all of it; pf_layer's records
+          .skip 8 + 2 * PF_SZ                   // wants all of it; PF_CPU, the records
 qp:       .skip QP_SZ                             // q35_prefill's layer and pass
 qp_ba:    .skip 512 * NPU_BATCH                 // b, a [token][128]
 dnb_kh_t0: .skip 8                              // the pass's first token for dnb_kh_item

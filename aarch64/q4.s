@@ -34,7 +34,7 @@
 
         .text
         .global q4_validate, q4_ple_open, q4_streams, q4_pre, q4_pre_mlp, q4_add, q4_final, q4_ple_prefetch
-        .global q4_pf_ple_prefetch, emb_warm
+        .global q4_pf_ple_prefetch, emb_warm, q4ask_to
         .global q4_repack_layer, q4_repack_final, q4_mv, q4_bmm, q4_ple_bf16
         .global q4_rows_bf16, q4_r16, q4_mix, q4_ple_ctx, q4_ple_ask
         .global q4_e, q4_e_rows, q4_ctx_at, q4_pkv16
@@ -913,7 +913,10 @@ q4_ple_ask:
 // whose PLE will read the n-gram table. Their random reads from the eMMC then
 // queue up together and run behind the layers before the PLE layer, where
 // q4_pf_ple finds them in the page cache; a full queue blocks the asker, not
-// the prompt. What it had left of the last prompt is dropped.
+// the prompt. What it had left of the last prompt is dropped. Of a text that is
+// run in parts n is the end of the next part (q4ask_to: main.s, pr_part): a new
+// text's rows are on the disk, 15 pages a token, more than the first layer
+// hides, and while a part's other layers run the disk has nothing to do.
 q4_pf_ple_prefetch:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
@@ -3696,6 +3699,7 @@ q4_r16: .skip   16 * Q4R16_MAX                  // per layer: the router's BF16 
 q4ask_up:   .skip 8                             // the asker: 0 not started, 1 none, else
                                                 // q4_ask_start's answer + 1
 q4ask_mask: .skip 8                             // its CPUs
+q4ask_to:   .skip 8                             // a part of a text is run: the end of the next one
         .p2align 6
 q4ask_gen:  .skip 4                             // a futex word: more work each time
 q4ask_idle: .skip 4                             // 1: asleep on it

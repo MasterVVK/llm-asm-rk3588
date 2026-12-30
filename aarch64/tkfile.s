@@ -21,8 +21,10 @@
 //           it (tk_rows); then for each layer with a KV cache and each of its kv
 //           heads the rows of K, those of V and, with the first head, the keys of
 //           the layer's whole blocks. The MTP block has none of the last token,
-//           whose entry waits for the next one (main.s: srv_entries): two files of
-//           a text are the same bytes
+//           whose entry waits for the next one (main.s: srv_entries). Two files of
+//           a text that was read in the same parts and passes are the same bytes
+//           (the streams' rows before the last pass are those of the layer before
+//           the last)
 // The checksums are CRC-32, as zlib's. A file that is not whole, or was made with
 // other files of the model or another form of the KV cache (tf_ident), or that has
 // other tokens than the prompt, is not used: a line on stderr says why, and the text
