@@ -1051,8 +1051,10 @@ npu_init:
         sub     x1, x1, x10
         bl      nx_fewer
         add     x1, x1, x10
+        sub     x11, x1, x10            // (what is left without them)
         cmp     x1, x0
         csel    x10, x10, xzr, ls
+        csel    x1, x1, x11, ls
         ADR_L   x9, npu_nx
         str     x10, [x9]
 15:     ADR_L   x9, npu_mtp             // the MTP block's out of what is left,
