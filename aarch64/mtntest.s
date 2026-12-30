@@ -683,6 +683,8 @@ mtn_test:
         lsl     w10, w10, #2
         ADR_L   x9, mtp_dwt
         str     w10, [x9]
+        ADR_L   x9, g_q4k_on                    // (the inputs' sums for them)
+        str     w10, [x9]
         mov     x10, #1
         ADR_L   x9, mtp_on
         str     x10, [x9]
