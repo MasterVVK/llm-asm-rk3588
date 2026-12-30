@@ -1055,6 +1055,7 @@ side_items:
         subs    x5, x3, w2, uxtw        // items left
         b.ls    9f
         ldr     x6, [x23]
+        cbz     x6, 9f                  // (closed to them again meanwhile)
         cmp     x5, x6
         b.lo    9f
         add     x7, x2, #1
