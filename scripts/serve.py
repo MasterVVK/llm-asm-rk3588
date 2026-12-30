@@ -2070,7 +2070,8 @@ class Handler(BaseHTTPRequestHandler):
     def start_stream(self, rid, created, kind, chat):
         """The stream's headers, and the first chunk of a chat's. This and the
         functions below: False when the client is gone."""
-        self.close_connection = True
+        self.close_connection = True        # (a connection has one stream at most: its slow seconds are that stream's;
+        self.slow = 0.0                     # counted from here all the same)
         try:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
