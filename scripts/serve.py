@@ -144,6 +144,9 @@ STAMP = re.compile(r"\[ *(\d+\.\d+)\] \S+ [^ :]+: ")      # what a line of that 
 CLIENT_S = 60                   # a client that takes or sends nothing for this long is gone (it may have left the
                                 # network without a word, and the others wait for its answer to end)
 BODY_MOST = 1 << 24             # bytes of a request's body
+CHAT_MOST = 1 << 21             # and of a chat's or a completion's, or 64 for each position of a larger context: what fits is
+                                # far less, and as objects, while its request waits for its turn, a body takes up to sixty
+                                # times its bytes of the server's memory
 KEEP = 1 << 13                  # request flag: the text goes on after the first tokens of an earlier one
 DRAW = 1 << 17                  # request flag: before the text come the settings its tokens are drawn by (drawing)
 TYPING = 1 << 18                # request flag: the start of a question that is still being typed
@@ -183,6 +186,8 @@ ERRORS = {1: "the prompt has no tokens",
           8: "there is no room for it beside the other answers"}
 THINK_IDS = {151936: (151667, 151668), 248320: (248068, 248069)}    # <think>, </think> by vocabulary
 EFFORTS = ("xhigh", "high", "low", "off")
+STOPS_MOST, STOP_CHARS = 16, 256        # stop strings of a request, and the characters of one: each token is looked at for all of
+                                        # them, with as much of the text before it as the longest has
 EFFORT_OF = {"none": "off", "minimal": "low", "medium": "high", "max": "xhigh"}         # the other names of OpenAI's API
 # the words of Qwen4's template on tools, and the shape of a call in an answer
 TOOLS_HEAD = """# Tools
@@ -203,8 +208,19 @@ If you choose to call a function, use exactly this format:
 </function>
 </tool_call>"""
 CALL_START = "<tool_call>"
-CALL = re.compile(r"<tool_call>\s*<function=([^>]*)>(.*?)</function>\s*</tool_call>", re.S)
-PARAM = re.compile(r"<parameter=([^>]*)>\n?(.*?)\n?</parameter>\s*(?=<parameter=|$)", re.S)
+CALL = re.compile(r"<tool_call>\s*<function=([^>]{0,256})>(.*?)</function>\s*</tool_call>", re.S)
+PARAM = re.compile(r"<parameter=([^>]{0,256})>\n?(.*?)\n?</parameter>\s*(?=<parameter=|$)", re.S)
+CALL_END = re.compile(r"</function>\s*</tool_call>")                # where a call can end, and a parameter: a beginning with no
+PARAM_END = re.compile(r"</parameter>\s*(?=<parameter=|$)")         # end after it is looked at to the end of the text, each of
+                                                                    # ten thousand of them, and no other thread runs meanwhile
+
+
+def last(ends, s):
+    """Where the last of them ends in s (0: there is none)."""
+    at = 0
+    for m in ends.finditer(s):
+        at = m.end()
+    return at
 
 
 def drivers_said(since):
@@ -265,6 +281,7 @@ def named(path, data):
 
 
 THERMAL = "/sys/class/thermal"  # where the system says how hot it is
+HOT_UNKNOWN = 999               # degrees that hottest() says when it cannot be read any more
 COOL_S = 240                    # --cool: no longer than that before a part, which is as long as the engine reads
 BESIDE_PART, BESIDE_SHARE = 256, 0.5    # --together: tokens of a new text read at once while answers go on, and what of
                                         # that time those then have before the next ones
@@ -282,7 +299,8 @@ LOOK_S = 60                     # the same files' numbers by itself. So long the
 
 
 def hottest():
-    """The temperature of the hottest of the system's thermal zones in degrees Celsius, 0 without any."""
+    """The temperature of the hottest of the system's thermal zones in degrees Celsius, 0 without any. HOT_UNKNOWN when none
+    can be read any more (a process without a file left to open): nobody goes on as if the board were cold."""
     best = 0
     with contextlib.suppress(OSError):
         for zone in os.listdir(THERMAL):
@@ -290,7 +308,18 @@ def hottest():
                 if zone.startswith("thermal_zone"):
                     with open(os.path.join(THERMAL, zone, "temp")) as f:
                         best = max(best, int(f.read()) / 1000)
-    return best
+    if best or not hottest.seen:
+        if hottest.lost:
+            sys.stderr.write("the board's temperature can be read again\n")
+        hottest.seen, hottest.lost = hottest.seen or best > 0, False
+        return best
+    if not hottest.lost:
+        hottest.lost = True
+        sys.stderr.write("the board's temperature cannot be read any more (%s): until it can, the board counts as hot\n" % THERMAL)
+    return HOT_UNKNOWN
+
+
+hottest.seen = hottest.lost = False     # it has been read once; it cannot be now
 
 
 def first_line(path):
@@ -526,6 +555,7 @@ class Going:
         self.others = 0         # so many answers were beside it when it was sent
         self.owed = self.told = False   # stop(): the engine is to be told once the request in its input has begun; it is told
         self.lost = None        # stop()'s timer
+        self.turn = None        # its Turn, which is over when the answer ends or goes on beside others
 
 
 class Turn:
@@ -533,7 +563,7 @@ class Turn:
     low = 0                     # --hot-clock: the last lowering of the clocks for it (Clock.lower)
 
     def __init__(self, engine):
-        self.lock, self.has, self.go = engine.lock, False, Going()
+        self.lock, self.has, self.go, self.count = engine.lock, False, Going(), engine.count
 
     def __enter__(self):
         self.lock.acquire()
@@ -541,8 +571,10 @@ class Turn:
         return self
 
     def over(self):
-        if self.has:
-            self.has = False
+        """Once, whoever says it: the request's handler, or the thread that hears the engine (reads)."""
+        with self.count:
+            has, self.has = self.has, False
+        if has:
             self.lock.release()
 
     def __exit__(self, *_):
@@ -708,6 +740,8 @@ class Engine:
                     if asked:                   # (that byte was for an answer that has its turn)
                         self.stop(go)
                     self.owes()
+                    if go.turn:                 # (not when its handler gets there: that may be far behind what the engine has
+                        go.turn.over()          # said, or wait for a client that takes nothing, and the next request with it)
                     go.heard.put(("beside",))
                     continue
                 if a == MAGIC_OF:
@@ -725,6 +759,8 @@ class Engine:
                     self.hurry(go)
                 if ev[0] != "token" and not go.no:
                     self.owes()
+                if ev[0] == "end" and ev[1]["stop"] != CUT and go.turn:     # (an answer's end: nothing of it is run after that)
+                    go.turn.over()
                 go.heard.put(ev)
         except (EngineGone, OSError, struct.error, KeyError, AttributeError) as e:
             with self.count:                    # (the last three: out of step, which is as bad)
@@ -894,6 +930,7 @@ class Engine:
             # the first part: some three letters a token; the engine ends a part only when more than an eighth of it is left.)
             parts = reached or doc or most and len(text) - chars > 3 * (most + most // 8)
             turn.go = go = Going(Talk(text if chat else "", marks, who))
+            go.turn = turn
             with contextlib.closing(self.run(data, max_tokens, flags | (KEEP | TALK if marks else 0) | (AS_SHORT if parts else 0), draw, client,
                                              go, self.documents.path(doc["id"]) if doc else None,
                                              yields=bool(typed), most=most)) as events:
@@ -1316,9 +1353,13 @@ class Documents:
 
 
 def has_left(client):
-    """Whether a client has closed its end of the connection."""
+    """Whether a client has closed its end of the connection: also when bytes that it has sent before lie there unread, and
+    whatever the socket's number is (select() takes none from 1024 on)."""
     try:
-        return bool(select.select([client], [], [], 0)[0]) and not client.recv(1, socket.MSG_PEEK)
+        look = select.poll()
+        look.register(client, select.POLLIN | select.POLLRDHUP)
+        seen = look.poll(0)
+        return bool(seen) and (seen[0][1] != select.POLLIN or not client.recv(1, socket.MSG_PEEK))
     except OSError:
         return True
 
@@ -1410,7 +1451,7 @@ def calls_q4(calls):
 def in_call_order(messages):
     """The messages, each run of tool results in the order of the calls they
     answer, when every one of them names its call and is text."""
-    out, run, ids = [], [], []
+    out, run, ids = [], [], {}
     for m in messages + [None]:
         if m is not None and m.get("role") == "tool":
             content = m.get("content")
@@ -1418,7 +1459,7 @@ def in_call_order(messages):
             text = content is None or isinstance(content, (str, list)) and all(
                 isinstance(p, str) or isinstance(p, dict) and p.get("type") == "text" for p in parts)
             cid = m.get("tool_call_id")
-            run.append((ids.index(str(cid)) if text and cid is not None and str(cid) in ids else None, m))
+            run.append((ids.get(str(cid)) if text and cid is not None else None, m))
             continue
         if all(at is not None for at, _ in run):
             run.sort(key=lambda r: r[0])
@@ -1426,7 +1467,10 @@ def in_call_order(messages):
         run = []
         if m is not None:
             if m.get("role") == "assistant":
-                ids = [str(c["id"]) for c in m.get("tool_calls") or [] if isinstance(c, dict) and c.get("id") is not None]
+                ids = {}                # (by their names: a list would be looked through for each result)
+                for c in m.get("tool_calls") or []:
+                    if isinstance(c, dict) and c.get("id") is not None:
+                        ids.setdefault(str(c["id"]), len(ids))
             out.append(m)
     return out
 
@@ -1526,14 +1570,14 @@ class Calls:
 
     def end(self):
         """-> (the text left: what is no whole call, as it is; the calls as the API has them)."""
-        calls = []
-        for name, body in CALL.findall(self.calls):
+        calls, head = [], self.calls[:last(CALL_END, self.calls)]
+        for name, body in CALL.findall(head):
             name = name.strip()
             types = self.schemas.get(name, {})
-            args = {k.strip(): value_of(v, types.get(k.strip())) for k, v in PARAM.findall(body)}
+            args = {k.strip(): value_of(v, types.get(k.strip())) for k, v in PARAM.findall(body[:last(PARAM_END, body)])}
             calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
                           "function": {"name": name, "arguments": tojson(args)}})
-        left = CALL.sub("", self.calls)
+        left = CALL.sub("", head) + self.calls[len(head):]
         return self.held + (left if left.strip() else ""), calls
 
 
@@ -1642,10 +1686,12 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "asm-llm-serve"
     timeout = CLIENT_S              # of the connection: each read and each write
     typed = False                   # a request about a question that is still being typed
+    slow = 0.0                      # seconds that a stream has waited for its client to take what was written
 
     def log_message(self, fmt, *args):
         if not self.typed:          # (many of them come with every question)
-            sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+            sys.stderr.write("%s %s\n" % (self.address_string(), re.sub(         # (the request's line is the client's: no
+                r"[\x00-\x1f\x7f-\x9f]", lambda c: "\\x%02x" % ord(c[0]), fmt % args)))     # line of its own, nothing for a terminal)
 
     def send_json(self, code, obj):
         body = utf8(tojson(obj))
@@ -1671,7 +1717,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def authorized(self):
         key = self.server.cfg.api_key
-        if not key or self.headers.get("Authorization", "") == "Bearer " + key:
+        if not key or hmac.compare_digest(self.headers.get("Authorization", "").encode("latin-1", "replace"), utf8("Bearer " + key)):
             return True
         self.refuse(401, "invalid API key", "authentication_error")
         return False
@@ -1680,7 +1726,9 @@ class Handler(BaseHTTPRequestHandler):
         """The request's body. ValueError: its length is unknown or beyond
         BODY_MOST. It stays unread then, and the connection ends with the answer."""
         n, *more = self.headers.get_all("Content-Length") or ["0"]
-        if more or self.headers.get("Transfer-Encoding") or not re.fullmatch("[0-9]{1,9}", n) or int(n) > BODY_MOST:
+        if more or getattr(self.headers, "defects", True) or self.headers.get("Transfer-Encoding") is not None or not re.fullmatch("[0-9]{1,9}", n) or \
+                int(n) > BODY_MOST:         # (defects: a line that is no header, such as a name with a space before its colon,
+                                            # hides every header after it, the body's length too)
             self.close_connection = True
             raise ValueError("a body of at most %d bytes is required, with its Content-Length" % BODY_MOST)
         return self.rfile.read(int(n))
@@ -1693,7 +1741,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         eng, cfg = self.server.engine, self.server.cfg
-        if any(self.headers.get(h, "0") != "0" for h in ("Content-Length", "Transfer-Encoding")):
+        if getattr(self.headers, "defects", True) or self.headers.get_all("Content-Length", ["0"]) != ["0"] or self.headers.get("Transfer-Encoding") is not None:
             self.close_connection = True        # (the body, which is not read, would be the next request, and not a proxy's)
         if self.path == "/health":
             self.send_json(503 if eng.stuck else 200, {"status": eng.gone if eng.stuck else "ok",
@@ -1786,9 +1834,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.ends()
         self.send_json(200, docs.told(doc))
 
-    def asked_json(self):
-        """The object in the request's body. ValueError: there is none."""
+    def asked_json(self, most=BODY_MOST):
+        """The object in the request's body. ValueError: there is none, or it has more than so many bytes."""
         req = self.body()
+        if len(req) > most:
+            raise ValueError("a body of at most %d bytes is required here" % most)
         try:
             req = json.loads(req or b"{}")
         except (ValueError, RecursionError):
@@ -1805,7 +1855,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorized():
             return
         try:
-            req = self.asked_json()
+            req = self.asked_json(max(CHAT_MOST, 64 * self.server.engine.ctx))
             args = self.asked(req, self.path == "/v1/chat/completions")
             keys = [req.get(k) for k in ("prompt_cache_key", "safety_identifier", "user")]
             self.who = self.client_address[0], next((k for k in keys if k and isinstance(k, str)), None)
@@ -1853,6 +1903,8 @@ class Handler(BaseHTTPRequestHandler):
         stops = [stops] if isinstance(stops, str) else stops
         if not isinstance(stops, list) or not all(isinstance(s, str) for s in stops):
             raise ValueError("stop: a string or a list of strings is required")
+        if len(stops) > STOPS_MOST or any(len(s) > STOP_CHARS for s in stops):
+            raise ValueError("stop: at most %d strings of at most %d characters" % (STOPS_MOST, STOP_CHARS))
         max_tokens = req.get("max_completion_tokens", req.get("max_tokens")) or 0
         if not isinstance(max_tokens, int) or max_tokens < 0:
             raise ValueError("max_tokens: a non-negative integer is required")
@@ -2030,7 +2082,16 @@ class Handler(BaseHTTPRequestHandler):
         return not chat or self.chunk(rid, created, kind, {"role": "assistant", "content": ""}, None)
 
     def event_raw(self, b):
+        """False too for a client that has kept its stream waiting for the connection's timeout in all: one that takes a little now and then
+        lets no single write take that long, and would hold its thread, and without --together the engine, as long as it likes."""
         try:
+            room = select.poll()
+            room.register(self.connection, select.POLLOUT)
+            if not room.poll(0):
+                t0 = time.monotonic()
+                if not room.poll(max(self.timeout - self.slow, 0) * 1000):
+                    return False
+                self.slow += time.monotonic() - t0
             self.wfile.write(b)
             self.wfile.flush()
             return True
@@ -2064,12 +2125,44 @@ def cpu_list(s):
     return cpus
 
 
+CLIENTS_MOST = 128              # connections at once: each has a thread and an open file, of which a process has 1,024, and
+                                # without one left nobody is let in, and nobody can read how hot the board is (hottest)
+
+
 class Listener(ThreadingHTTPServer):
     """The server's socket. A signal that asks for the end is seen between two connections, half a second later at most:
     in the middle of one its thread would be there and its socket gone, or neither."""
     daemon_threads = True
     asked = False
     since = None                    # when it was seen here that the engine is gone
+    clients = 0                     # connections that have a thread
+    door = threading.Lock()         # of that number
+
+    def process_request(self, request, client_address):
+        """A thread for a connection, while fewer than CLIENTS_MOST have one: any other is told so and closed at once."""
+        with self.door:
+            full = self.clients >= CLIENTS_MOST
+            self.clients += not full
+        if full:
+            with contextlib.suppress(OSError):
+                request.settimeout(0)
+                body = b'{"error": {"message": "too many connections", "type": "server_error", "code": null}}'
+                request.send(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Type: application/json\r\n"
+                             b"Content-Length: %d\r\n\r\n" % len(body) + body)
+            return self.shutdown_request(request)
+        try:
+            super().process_request(request, client_address)
+        except BaseException:               # (no thread for it)
+            with self.door:
+                self.clients -= 1
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self.door:
+                self.clients -= 1
 
     def service_actions(self):
         if self.asked:
