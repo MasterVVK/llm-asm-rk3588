@@ -855,8 +855,8 @@ class Engine:
                         go.talk.marks = [m for m in go.talk.marks if m[1] <= n_prompt]
                     self.holds(no, go.talk, n_prompt + n_gen)
                     self.served += not go.part and b != CUT     # (a part of a question is no answer)
-                    if n_prompt - cached >= 256:
-                        self.speed = (n_prompt - cached) / max(t_prompt / 1e9, 0.001)
+                    if n_prompt - cached >= 256:    # (its rests are no reading: a_part() must not shrink for them)
+                        self.speed = (n_prompt - cached) / max(t_prompt / 1e9 - rested / 1e3, 0.001)
             return ("end", {"stop": b, "prompt_tokens": n_prompt, "completion_tokens": n_gen,
                             "prompt_s": t_prompt / 1e9, "decode_s": t_gen / 1e9, "npu": npu,
                             "cached_tokens": cached, "given_up": gone, "file": file, "talk": no, "rested_ms": rested})

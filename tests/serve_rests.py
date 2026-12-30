@@ -6,7 +6,9 @@ The engine is a stand-in (this file, run by serve.py): a byte is a token, and a 
 whichever is less, which its end frame says. A text of some 8,000 bytes is read in several parts (--cool: the board of
 this test has no sensor, so nothing waits). With `--soc-rest FILE 80.4 78.5 --soc-rest-most 2 3` and rests of 1,700 ms
 the parts have to be sent with 3000, 1300, 0, .. ms, and the answer says 3000 ms of rests. A second text begins
-with 3000 again. Without the option no part is sent with such a number, and the engine is started without it."""
+with 3000 again. Without the option no part is sent with such a number, and the engine is started without it.
+The stand-in's time of a part is its reading at 60 tokens a second and its rest, as the engine's clock has it: the parts
+after a rest have to be as long as the first, since a rest is no slow reading."""
 import http.client, json, os, select, socket, struct, subprocess, sys, tempfile, time
 
 READY, END = 0xFFFFFFFC, 0xFFFFFFFF
@@ -47,7 +49,7 @@ def engine():
         while not cut and words < most_words:
             o.write(struct.pack("<II", 100 + words, 2) + b" w"); o.flush(); words += 1
         had = text[:ran] + b" w" * words
-        o.write(struct.pack("<IIIIQQ6I", END, (4 if cut else 1) | rested << 8, ran, words, int((ran - kept) / 60 * 1e9), 10**6, 1 << 8, kept, 1, len(had), 1, 0))
+        o.write(struct.pack("<IIIIQQ6I", END, (4 if cut else 1) | rested << 8, ran, words, int(((ran - kept) / 60 + rested / 1e3) * 1e9), 10**6, 1 << 8, kept, 1, len(had), 1, 0))
         o.flush()
 
 
@@ -117,6 +119,10 @@ with tempfile.TemporaryDirectory() as t:
     check(len(texts) == 3 and all(t == [str(max(3000 - 1700 * k, 0)) for k in range(len(t))] for t in texts) and
           len(texts[0]) >= 3 and len(texts[1]) >= 3 and len(texts[2]) == 1, "two texts in parts and a short one: left %s" % ", ".join(left))
     check([g.get("rested_ms") for g in got] == [3000, 3000, 1700], "the answers' rests: %s" % [g.get("rested_ms", g) for g in got])
+    sizes, k = [int(x.split()[1]) for x in lines[1:]], 0
+    for t in texts[:2]:                                     # (the last part of a text is what is left of it)
+        check(len(set(sizes[k:k + len(t) - 1])) == 1 and sizes[k] == 1280, "the parts after a rest are as long as the first: %s" % sizes[k:k + len(t)])
+        k += len(t)
     lines, got = served([], [long_a])
     argv = json.loads(lines[0][5:])
     left = [x.split("left ")[1] for x in lines[1:]]
