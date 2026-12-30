@@ -95,6 +95,8 @@ tp_init:
         stp     x19, x20, [sp, #16]
         mov     x20, x0
         bl      tp_build_cpu_list
+        mov     x0, x20
+        bl      tp_cpu_say
         ADR_L   x1, tp_big_count
         ldr     x2, [x1]
         ADR_L   x1, tp_cpu_count
@@ -297,6 +299,70 @@ tp_init:
         ldp     x29, x30, [sp], #32
         ret
 
+// void tp_cpu_say(uint64 n x0): one line on stderr when the CPUs this process
+// may use are not what n threads (0: as many as there are fast cores) count
+// on: no mask, a CPU it could not be pinned to, fewer CPUs than threads, or no
+// fast core among them. Nothing else changes: tp_init goes on with what is there.
+tp_cpu_say:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        mov     x19, x0
+        ADR_L   x9, tp_cpu_count
+        ldr     x20, [x9]
+        ADR_L   x9, tp_pin_err
+        ldr     x21, [x9]
+        cbnz    x20, 1f
+        mov     x0, #2
+        ADR_L   x1, msg_tp_nomask
+        bl      write_cstr
+        b       9f
+1:      cbz     x21, 2f
+        mov     x0, #2
+        ADR_L   x1, msg_tp_nopin1
+        bl      write_cstr
+        mov     x0, #2
+        neg     x1, x21
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_tp_nopin2
+        bl      write_cstr
+        b       9f
+2:      cmp     x19, x20
+        b.ls    3f
+        mov     x0, #2
+        ADR_L   x1, msg_tp_few1
+        bl      write_cstr
+        mov     x0, #2
+        mov     x1, x19
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_tp_few2
+        bl      write_cstr
+        mov     x0, #2
+        mov     x1, x20
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_tp_few3
+        bl      write_cstr
+        b       9f
+3:      ADR_L   x9, tp_big_count
+        ldr     x9, [x9]
+        cbnz    x9, 9f
+        mov     x0, #2
+        ADR_L   x1, msg_tp_nobig1
+        bl      write_cstr
+        mov     x0, #2
+        mov     x1, x20
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_tp_nobig2
+        bl      write_cstr
+9:      ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
 // Collect the CPUs this process may run on (taskset mask) into tp_cpu_list,
 // big cores first: the main thread (tid 0) does all sequential work and must
 // not land on a slow Cortex-A55. Each CPU is visited once to read its MIDR.
@@ -327,6 +393,10 @@ tp_build_cpu_list:
         add     x2, sp, #176 - 8
         mov     x8, #SYS_sched_setaffinity
         svc     #0
+        cbz     x0, .Lcl_pinned
+        ADR_L   x3, tp_pin_err          // not pinned: the MIDR read below is that
+        str     x0, [x3]                // of whatever CPU this thread is on
+.Lcl_pinned:
         mrs     x0, midr_el1
         ubfx    x0, x0, #4, #12
         mov     x1, #MIDR_PART_A55
@@ -1091,6 +1161,14 @@ side_items:
         ret
 
         .section .rodata
+msg_tp_nomask: .asciz "[asm-llm] threads: the CPUs this process may use cannot be read (sched_getaffinity): threads are not pinned\n"
+msg_tp_nopin1: .asciz "[asm-llm] threads: cannot pin to a CPU of the mask (sched_setaffinity: errno "
+msg_tp_nopin2: .asciz "): which cores are fast is not known, and threads may share a core\n"
+msg_tp_few1:   .asciz "[asm-llm] threads: -t "
+msg_tp_few2:   .asciz ", but the CPUs that this process may use are "
+msg_tp_few3:   .asciz " (taskset, cpuset or container): threads share them\n"
+msg_tp_nobig1: .asciz "[asm-llm] threads: no fast core (Cortex-A76) among the "
+msg_tp_nobig2: .asciz " CPUs this process may use: all threads on slow cores\n"
         .balign 8
 gemv_kernels:                           // by kernel variant: A55, then 1, 2, 3, 4+ A76 threads;
         .quad   matmul_q8_0_4x4_a55, matmul_q8_0_4x4_pf1, matmul_q8_0_4x4_pf2
@@ -1186,6 +1264,7 @@ tp_mixed:   .skip 8                     // 1: the threads run on A76 and A55 tog
 tp_little_off: .skip 8                  // 1: the A55 threads take no items (main.s:
                                         // generation on a mixed pool)
 tp_cpu_list: .skip 64
+tp_pin_err: .skip 8                     // tp_build_cpu_list: sched_setaffinity's error, or 0
 tp_little_tmp: .skip 64
         .balign 8
 tp_ready:   .skip 8                     // workers pinned and waiting (tp_init)
