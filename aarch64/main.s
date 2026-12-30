@@ -273,16 +273,13 @@ _start:
 .Lopt_p: NEXT_ARG x0
         str     x0, [x24, #O_PROMPT]
         b       .Lnext
-.Lopt_n: NEXT_ARG x0
-        bl      parse_u64
+.Lopt_n: NEXT_INT
         str     x0, [x24, #O_MAX_TOK]
         b       .Lnext
-.Lopt_t: NEXT_ARG x0
-        bl      parse_u64
+.Lopt_t: NEXT_INT
         str     x0, [x24, #O_THREADS]
         b       .Lnext
-.Lopt_c: NEXT_ARG x0
-        bl      parse_u64
+.Lopt_c: NEXT_INT
         str     x0, [x24, #O_CTX]
         b       .Lnext
 .Lopt_think:
@@ -301,13 +298,11 @@ _start:
         mov     x0, #1
         str     x0, [x24, #O_HP]
         b       .Lnext
-.Lopt_chunk: NEXT_ARG x0
-        bl      parse_u64
+.Lopt_chunk: NEXT_INT
         ADR_L   x1, tp_chunk_shift
         str     x0, [x1]
         b       .Lnext
-.Lopt_batch: NEXT_ARG x0                 // capped once the pass buffers are known
-        bl      parse_u64
+.Lopt_batch: NEXT_INT                   // capped once the pass buffers are known
         str     x0, [x24, #O_BATCH]
         b       .Lnext
 .Lopt_npu:
@@ -321,8 +316,7 @@ _start:
         mov     x0, #1
         str     x0, [x24, #O_NPUANY]
         b       .Lnext
-.Lopt_npumem: NEXT_ARG x0                // npu.s: MiB + 1
-        bl      parse_u64
+.Lopt_npumem: NEXT_INT                  // npu.s: MiB + 1
         add     x0, x0, #1
         ADR_L   x1, npu_mem_cap
         str     x0, [x1]
@@ -336,8 +330,7 @@ _start:
         b       .Lnext
 1:      ERR     msg_err_rest
 2:      ERR     msg_err_restc
-.Lopt_side: NEXT_ARG x0
-        bl      parse_u64
+.Lopt_side: NEXT_INT
         str     x0, [x24, #O_SIDE]
         b       .Lnext
 .Lopt_npuatt:                           // nattn.s: Qwen4's attention in the prompt
@@ -345,14 +338,13 @@ _start:
         ADR_L   x1, na_opt
         str     x0, [x1]
         b       .Lnext
-.Lopt_npudoc: NEXT_ARG x0               // nahot.s: and past QSA's budget, in a
-        bl      parse_u64               // prompt of so many tokens at most
+.Lopt_npudoc: NEXT_INT                  // nahot.s: and past QSA's budget, in a
+                                        // prompt of so many tokens at most
         cbz     x0, .Lusage
         ADR_L   x1, nh_opt
         str     x0, [x1]
         b       .Lnext
-.Lopt_npumin: NEXT_ARG x0
-        bl      parse_u64
+.Lopt_npumin: NEXT_INT
         str     x0, [x24, #O_NPUMIN]
         b       .Lnext
 .Lopt_gpu:
@@ -377,7 +369,8 @@ _start:
         mov     x0, #2
         cbnz    x1, 1f
         ldr     x0, [x20, x21, lsl #3]
-        bl      parse_u64
+        bl      parse_int
+        cbnz    x1, .Lbad_num
         sub     x1, x0, #2
         cmp     x1, #(WV_G - 2)
         b.hi    .Lusage
@@ -390,8 +383,8 @@ _start:
         ADR_L   x1, gd_aopt
         str     x0, [x1]
         b       .Lnext
-.Lopt_wavefrom: NEXT_ARG x0              // --wave auto: the long prompts' order from
-        bl      parse_u64               // so many tokens on, more than a pass has
+.Lopt_wavefrom: NEXT_INT                // --wave auto: the long prompts' order from
+                                        // so many tokens on, more than a pass has
         .ifndef WV_FROM_MIN             // (test builds: passes of fewer tokens)
         .equ WV_FROM_MIN, (NPU_BATCH + 1)
         .endif
@@ -407,14 +400,14 @@ _start:
         mov     x0, #GX_SHARE_AUTO
         cbnz    x1, 1f
         ldr     x0, [x20, x21, lsl #3]
-        bl      parse_u64
+        bl      parse_int
+        cbnz    x1, .Lbad_num
         cmp     x0, #100
         b.hi    .Lusage
 1:      ADR_L   x1, gx_share
         str     x0, [x1]
         b       .Lnext
-.Lopt_gpumin: NEXT_ARG x0                // gpux.s: shorter prompts without it
-        bl      parse_u64
+.Lopt_gpumin: NEXT_INT                  // gpux.s: shorter prompts without it
         ADR_L   x1, gx_min
         str     x0, [x1]
         b       .Lnext
@@ -438,8 +431,8 @@ _start:
         ADR_L   x1, gx_nosc
         str     x0, [x1]
         b       .Lnext
-.Lopt_gpuwarm: NEXT_ARG x0               // gpux.s: ms of warm-up before the
-        bl      parse_u64               // prompt's first GPU layer
+.Lopt_gpuwarm: NEXT_INT                 // gpux.s: ms of warm-up before the
+                                        // prompt's first GPU layer
         ADR_L   x1, gx_warm_ms
         str     x0, [x1]
         b       .Lnext
@@ -457,8 +450,8 @@ _start:
         ADR_L   x1, gx_check
         str     x0, [x1]
         b       .Lnext
-.Lopt_gpudnh: NEXT_ARG x0               // gxdnh.s: DeltaNet's value heads of a
-        bl      parse_u64               // pass on the GPU (0: none)
+.Lopt_gpudnh: NEXT_INT                  // gxdnh.s: DeltaNet's value heads of a
+                                        // pass on the GPU (0: none)
         cmp     x0, #32
         b.hi    .Lusage
         ADR_L   x1, gx_dnh_set
@@ -467,8 +460,8 @@ _start:
         ADR_L   x1, gx_dnh
         str     x0, [x1]
         b       .Lnext
-.Lopt_gpuple: NEXT_ARG x0                // gpux.s: PLE's chunks of tokens on the
-        bl      parse_u64               // GPU, at most 64 (gx_pemask's bits);
+.Lopt_gpuple: NEXT_INT                  // gpux.s: PLE's chunks of tokens on the
+                                        // GPU, at most 64 (gx_pemask's bits);
         cmp     x0, #64                 // 0: PLE on the CPU
         b.hi    .Lusage
         ADR_L   x1, gx_pchunk
@@ -511,8 +504,7 @@ _start:
 .Lopt_headlog: NEXT_ARG x0
         str     x0, [x24, #O_HEADLOG]
         b       .Lnext
-.Lopt_mtpdraft: NEXT_ARG x0
-        bl      parse_u64
+.Lopt_mtpdraft: NEXT_INT
         str     x0, [x24, #O_MTPDRAFT]
         b       .Lnext
 .Lopt_mtpgate: NEXT_DEC
@@ -552,12 +544,10 @@ _start:
         b.mi    .Lbad_num
         str     s0, [x24, #O_KEEP]
         b       .Lnext
-.Lopt_lookup: NEXT_ARG x0
-        bl      parse_u64
+.Lopt_lookup: NEXT_INT
         str     x0, [x24, #O_LOOKUP]
         b       .Lnext
-.Lopt_lookmin: NEXT_ARG x0
-        bl      parse_u64
+.Lopt_lookmin: NEXT_INT
         str     x0, [x24, #O_LOOKMIN]
         b       .Lnext
 .Lopt_lookfirst:
@@ -3459,7 +3449,7 @@ lk_report:
         ret
 
 // uint64 parse_int(const char *s x0) -> x0: an integer, digits alone; x1: 0, or
-// 1 when the string is none
+// 1 when the string is none, or one of more than 64 bits
 parse_int:
         mov     x2, x0
         mov     x0, #0
@@ -3468,7 +3458,11 @@ parse_int:
 1:      sub     w3, w3, #'0'
         cmp     w3, #9
         b.hi    2f
-        madd    x0, x0, x5, x3
+        umulh   x6, x0, x5
+        mul     x0, x0, x5
+        cbnz    x6, 2f                  // (more than 64 bits)
+        adds    x0, x0, x3
+        b.cs    2f
         ldrb    w3, [x2], #1
         cbnz    w3, 1b
         mov     x1, #0
