@@ -9,10 +9,11 @@
 //   A  mtp_prefill makes the block's entries of positions 4 .. 115 as it does
 //      now (no pass noted: mtp_kv_batch, eight positions at a time);
 //   B  from the same state, mtn_pass makes those of two passes that end early
-//      (10 .. 63: its blocks begin at 12; 72 .. 113: they end at 111), not
+//      (10 .. 61: its blocks begin at 12; 76 .. 113: they end at 111), not
 //      those of a pass between them (67 .. 74, as one that ends at a
 //      snapshot's position) and of the last one (117 .. 119); then
-//      mtp_prefill the missing ones.
+//      mtp_prefill the missing ones. Count its calls to emb_row in a
+//      copy of mtp.o: 8 + 16 + 8 positions, including the ring's tail.
 // In B the NPU is npu_mm_run below: the matmul of npu_mm_ins computed here in
 // fp16 from the slot's input planes and the block's fp16 weights, as the real
 // npu_mtp_conv wrote them, into the output planes, part of K by part (fp32
@@ -25,7 +26,8 @@
 // pass made the same up to the rounding (Q8_0 inputs there, fp16 here), and
 // the ring must be untouched by the passes and end as in A.
 //   C  passes that must not make entries make none; one with a stream that
-//      is not finite runs its jobs and is not noted.
+//      is not finite runs its jobs and is not noted. Repeat with only V
+//      infinite and check reuse of the slot before and after that pass.
 // Exit code 0: all checks passed.
 // ============================================================================
         .include "constants.s"
@@ -527,6 +529,19 @@ npu_mm_run:
         add     x23, x23, #1
         b       .Lnm_row
 .Lnm_done:
+        ADR_L   x9, h_vinf
+        ldr     x10, [x9]
+        cbz     x10, .Lnm_clean
+        ADR_L   x9, npu_st_s
+        ldr     x10, [x9, #56]
+        cmp     x10, #NPU_M_MTK
+        b.ne    .Lnm_clean
+        // Tile 0, first V plane, row 0.
+        mov     x10, #(T_KVD * 2)
+        mul     x10, x10, x22
+        mov     w11, #0x7c00
+        strh    w11, [x27, x10]
+.Lnm_clean:
         ADR_L   x9, npu_up_s                    // as npu_mm_submit describes them
         stp     x27, x22, [x9]
         ldr     x10, [x19, #NK_N]
@@ -542,6 +557,12 @@ npu_mm_run:
 6:      stp     x10, x11, [x9, #16]
         mov     x0, #0
         bl      npu_use
+        SAY     s_jobdone
+        ADR_L   x9, h_jobs
+        ldr     x1, [x9]
+        mov     x0, #1
+        bl      write_u64
+        SAY     s_nl
         mov     x0, #0
         ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
@@ -909,12 +930,12 @@ mtn_test:
         mov     x21, x20                        // (x20: the prompt's end)
         mov     x20, #T_N
         mov     x25, #10
-        mov     x26, #54
+        mov     x26, #52
         bl      mtn_pass
         cbnz    x0, .Lt_die
         ADR_L   x0, h_frame
-        mov     x25, #72
-        mov     x26, #42
+        mov     x25, #76
+        mov     x26, #38
         bl      mtn_pass
         cbnz    x0, .Lt_die
         mov     x20, x21
@@ -963,7 +984,26 @@ mtn_test:
         ADR_L   x9, h_fail
         mov     x10, #1
         str     x10, [x9]
-8:      ADR_L   x9, qsa_ring                    // the ring after the passes
+8:      ADR_L   x9, mtn_rg
+        ldp     x10, x11, [x9, #8]
+        ldp     x12, x13, [x9, #24]
+        // Check all four bounds independently.
+        cmp     x10, #12
+        cset    x1, ne
+        cmp     x11, #60
+        cinc    x1, x1, ne
+        cmp     x12, #76
+        cinc    x1, x1, ne
+        cmp     x13, #112
+        cinc    x1, x1, ne
+        ADR_L   x0, s_bounds
+        bl      h_check
+        ADR_L   x9, mtn_cnt
+        ldr     x1, [x9]
+        sub     x1, x1, #84
+        ADR_L   x0, s_count
+        bl      h_check
+        ADR_L   x9, qsa_ring                    // the ring after the passes
         ldr     x0, [x9]
         add     x0, x0, #(T_NL * QSA_R * QSA_D * 4)
         ADR_L   x1, h_ring0
@@ -980,15 +1020,15 @@ mtn_test:
         ADR_L   x0, s_cl1
         bl      h_check
         ADR_L   x2, h_toks2                     // and not with another ID in the
-        ldr     w22, [x2, #(4 * 90)]            // second pass
+        ldr     w22, [x2, #(4 * 112)]            // second pass
         eor     w9, w22, #1
-        str     w9, [x2, #(4 * 90)]
+        str     w9, [x2, #(4 * 112)]
         mov     x0, #T_A
         mov     x1, #T_B
         bl      mtn_look
         sub     x1, x0, #T_A
         ADR_L   x9, h_toks2
-        str     w22, [x9, #(4 * 90)]
+        str     w22, [x9, #(4 * 112)]
         ADR_L   x9, mtn_rg                      // (it has dropped them)
         ldr     x10, [x9]
         add     x1, x1, x10
@@ -996,10 +1036,17 @@ mtn_test:
         str     x10, [x9]
         ADR_L   x0, s_cl2
         bl      h_check
+        ADR_L   x9, h_cpu_rows
+        str     xzr, [x9]
         ADR_L   x0, h_toks2
         mov     x1, #T_A
         mov     x2, #T_B
         bl      mtp_prefill
+        ADR_L   x9, h_cpu_rows
+        ldr     x1, [x9]
+        sub     x1, x1, #32
+        ADR_L   x0, s_batch
+        bl      h_check
         ADR_L   x9, mtn_rg                      // (its notes are gone)
         ldr     x1, [x9]
         ADR_L   x0, s_c0
@@ -1062,6 +1109,26 @@ mtn_test:
         add     x22, x22, #1
         b       .Lt_pos
 .Lt_keys:
+        // 8 + 16 + 8 positions outside the retained ranges, per KV head.
+        ADR_L   x9, h_cnt
+        ldr     x1, [x9, #16]
+        sub     x1, x1, #(32 * T_NKV)
+        ADR_L   x0, s_cpu
+        bl      h_check
+        // Neither retained range may have been silently rebuilt on the CPU.
+        .irp    place, 12, 76
+        ldr     x0, [x19, #CTX_BUF_V_CACHE]
+        ldr     x9, =(\place * T_HD * 4)
+        add     x0, x0, x9
+        ADR_L   x1, h_rv
+        add     x1, x1, x9
+        mov     x2, #(T_HD * 4)
+        bl      h_same
+        cmp     x0, #0
+        cset    x1, eq
+        ADR_L   x0, s_changed
+        bl      h_check
+        .endr
         ADR_L   x0, s_k
         mov     x1, #T_PPM
         ADR_L   x2, h_stk
@@ -1182,10 +1249,11 @@ mtn_test:
         bl      .Lt_none
         ldr     x9, [x19, #CTX_BUF_MH]          // a stream that is not finite at
         ldr     x10, =(77 * HC * T_DIM * 4 + 400) // position 77: the pass runs
+        ldr     w24, [x9, x10]
         mov     w11, #0x7f800000                // its jobs and is not noted
         str     w11, [x9, x10]
         mov     x25, #72
-        mov     x26, #42
+        mov     x26, #16
         ADR_L   x0, h_frame
         bl      mtn_pass
         mov     x28, x0
@@ -1203,6 +1271,30 @@ mtn_test:
         cinc    x1, x1, ne
         ADR_L   x0, s_c7
         bl      h_check
+        ldr     x9, [x19, #CTX_BUF_MH]
+        ldr     x10, =(77 * HC * T_DIM * 4 + 400)
+        str     w24, [x9, x10]
+        mov     x20, #T_N
+        // Same slot and range. Repair, poison only V, repair again.
+        .irp    bad, 0, 1, 0
+        bl      mtn_reset
+        ADR_L   x9, h_vinf
+        mov     x10, #\bad
+        str     x10, [x9]
+        ADR_L   x0, h_frame
+        bl      mtn_pass
+        cbnz    x0, .Lt_die
+        ADR_L   x9, mtn_rg
+        ldr     x1, [x9]
+        .if     \bad
+        ADR_L   x0, s_vinf
+        .else
+        sub     x1, x1, #1
+        ADR_L   x0, s_repair
+        .endif
+        bl      h_check
+        .endr
+        mov     x20, x21
         ADR_L   x9, h_none
         ldr     x1, [x9]
         ADR_L   x0, s_c6
@@ -1239,15 +1331,14 @@ mtn_test:
         ret
 
 // x23 = a place in the block's text -> x0 = 1 when a pass made its entry:
-// 12 .. 63 (positions 15 .. 66) and 72 .. 107 (75 .. 110; 111 .. 114 were
-// made again by mtp_prefill). x9.
+// 12 .. 59 and 76 .. 107 (108 .. 111 were made again by mtp_prefill). x9.
 .Lt_made:
         mov     x0, #0
         cmp     x23, #12
         b.lo    1f
-        cmp     x23, #64
+        cmp     x23, #60
         b.lo    2f
-        cmp     x23, #72
+        cmp     x23, #76
         b.lo    1f
         cmp     x23, #108
         b.hs    1f
@@ -1268,7 +1359,7 @@ s_k5:   .asciz  " (the last "
 s_k6:   .asciz  "), copies "
 s_k7:   .asciz  ", tokens of a tile "
 s_a:    .asciz  "A: mtp_prefill, positions 4 .. 115, no pass noted\n"
-s_b:    .asciz  "B: mtn_pass of positions 10 .. 63 and 72 .. 113, then mtp_prefill 4 .. 115\n"
+s_b:    .asciz  "B: mtn_pass of positions 10 .. 61 and 76 .. 113, then mtp_prefill 4 .. 115\n"
 s_rg:   .asciz  "passes noted: "
 s_rg1:  .asciz  ", "
 s_rg2:  .asciz  " .. "
@@ -1298,6 +1389,14 @@ s_c6:   .asciz  "a pass on the threads, no drafts asked for, no block, the last 
 s_c7:   .asciz  "a stream that is not finite: not five jobs, or noted, or an error (0 wanted): "
 s_bad:  .asciz  "   <-- FAILED"
 s_nl:   .asciz  "\n"
+s_jobdone: .asciz "completed matrix "
+s_bounds: .asciz "range errors: "
+s_count: .asciz "pass count minus 84: "
+s_batch: .asciz "actual CPU positions minus 32: "
+s_cpu: .asciz "CPU head rows minus 64: "
+s_changed: .asciz "retained V row identical to CPU: "
+s_vinf: .asciz "passes noted with Inf only in V: "
+s_repair: .asciz "repaired pass count minus one: "
 s_ok:   .asciz  "mtntest: all checks passed\n"
 s_failed: .asciz "mtntest: FAILED\n"
 s_die:  .asciz  "mtntest: could not set up\n"
@@ -1315,6 +1414,7 @@ h_stk:  .skip   40                              // h_err's sums: K's, V's, the k
 h_stv:  .skip   40
 h_stq:  .skip   40
 h_cnt:  .skip   24
+h_vinf: .skip   8
 h_none: .skip   8
 h_frame: .skip  QF_SZ
 h_toks: .skip   (T_N + 8) * 4
@@ -1325,3 +1425,20 @@ h_rr:   .skip   QSA_R * QSA_D * 4
 h_rk:   .skip   T_NKV * T_SEQ * T_HD * 4
 h_rv:   .skip   T_NKV * T_SEQ * T_HD * 4
 h_rq:   .skip   T_BLK * QSA_D * 4
+
+// Only mtp.o calls this wrapper. Both mtp_kv_batch and mtp_step read one
+// embedding per position on the calling thread. Count those actual reads,
+// independently of the ranges which the passes say they have made.
+        .text
+        .balign 4
+        .global h_emb_row
+h_emb_row:
+        ADR_L   x9, h_cpu_rows
+        ldr     x10, [x9]
+        add     x10, x10, #1
+        str     x10, [x9]
+        b       emb_row
+
+        .bss
+        .balign 8
+h_cpu_rows: .skip 8
