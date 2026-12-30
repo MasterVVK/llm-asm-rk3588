@@ -45,15 +45,31 @@ class Fading(dict):
         return super().values()
 
 
+class Full(dict):
+    """Another answer in the only place beside a request, for 600 s."""
+    def __init__(self):
+        super().__init__({7: serve.Going()})
+
+    def __len__(self):
+        if super().__len__():
+            serve.time.now += 200
+            if serve.time.now >= 600:
+                self.clear()
+        return super().__len__()
+
+
 ways = []           # of each part: whether the experts are computed as in a short run (AS_SHORT)
+last = {}           # and what the end of the last request says
 
 
-def request(k, heat, key, text, steps=(), speed=60, doc=None, flags=0):
+def request(k, heat, key, text, steps=(), speed=60, doc=None, flags=0, full=False):
     e = object.__new__(serve.Engine)
     e.count, e.pen, e.lock = threading.Condition(), threading.Lock(), threading.Lock()
     e.documents, e.leaving, e.together, e.speed, e.breath_from = doc, False, 4, speed, 0
     e.cool_to, e.cool_beside, e.cool_short = 66, 76, key
-    e.beside, e.known = Fading(k), {}
+    e.beside, e.known = Full() if full else Fading(k), {}
+    if full:
+        e.together = 1
     e.write = lambda data: None
     if 4 in steps:
         talk = serve.Talk(text[:-1])
@@ -83,7 +99,9 @@ def request(k, heat, key, text, steps=(), speed=60, doc=None, flags=0):
 
     serve.hottest, e.run = hottest, run
     ways.clear()
-    list(e.answer(text, 5, flags))
+    *_, (_, end) = e.answer(text, 5, flags)
+    last.clear()
+    last.update(end)
     return sent
 
 
@@ -117,6 +135,10 @@ for key in keys:
         # The other answer ends before the retry. A mark rejected by the engine no longer shortens the text.
         check(f"retry after error {error}, cool-short={key}", request(100, heat, key, long, (error,)),
               [(256, 70), (1280, 60)])
+
+# The time in which a request waits for a place beside the others is not one in which the board cools down.
+got = request(0, lambda i, r: 72 if serve.time.monotonic() < 610 else 60, 0, "x" * 100, full=True)
+check("600 s of waiting for a place, then 10 s for the board", (got, round(last["cooled_s"])), ([(1280, 60)], 10))
 
 # What is read in parts is so as in short runs, and what follows a document: a question of one part is not. (A part after the
 # server's start has 1,280 tokens, later up to 2,048: a text of 1,500 is a question then.)

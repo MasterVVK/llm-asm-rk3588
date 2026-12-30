@@ -613,13 +613,13 @@ class Engine:
                     self.count.wait(min(left, 0.5))
                     if client and has_left(client):
                         raise ClientLeft()
-            t0 = time.monotonic()
             with self.count:                    # (a place beside the others)
                 while not typed and self.beside and (full or len(self.beside) >= self.together) and not self.leaving:
                     self.count.wait(0.5)
                     full = full and len(self.beside) >= full
                     if client and has_left(client):
                         raise ClientLeft()
+            t0 = time.monotonic()               # (that wait is not one for the board, which may be hot after it)
             part = self.a_part()
             while self.cool_to and not typed:
                 if client and has_left(client):
