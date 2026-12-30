@@ -10,7 +10,7 @@
 
 ## 支持的模型与功能
 
-- 采用 Gated DeltaNet 的混合专家模型 Qwen4-35B-A3B 和 Qwen3.6-35B-A3B 可直接使用各自的 GGUF 在 AArch64 上运行（[Qwen4](aarch64/README.zh-CN.md#qwen4-35b-a3b-超连接与-n-gram-表)、[Qwen3.6](aarch64/README.zh-CN.md#qwen36-35b-a3b-与-gated-deltanet)）：在 CM3588（32 GB）上借助 RK3588 的 NPU，Qwen4 的 34 到 556 个 token 的提示词为每秒 37–109 个 token，19,750 个 token 的文档为每秒 99 个；使用模型自带 MTP 块的草稿且稠密行用 6 位时，俄语问题每秒生成 14.4 个 token，代码 19.1 个，而 llama.cpp 在四个 A76 上最高为 5.0 个。
+- 采用 Gated DeltaNet 的混合专家模型 Qwen4-35B-A3B 和 Qwen3.6-35B-A3B 可直接使用各自的 GGUF 在 AArch64 上运行（[Qwen4](aarch64/README.zh-CN.md#qwen4-35b-a3b-超连接与-n-gram-表)、[Qwen3.6](aarch64/README.zh-CN.md#qwen36-35b-a3b-与-gated-deltanet)）：在 CM3588（32 GB）上芯片的三种处理器一起读取 Qwen4 约 1,300 至 1,800 个 token 的问题，每秒 161 个 token，读取 4,000 至 8,000 个 token 的文档，每秒 139 个，而 llama.cpp 在四个 A76 上每秒只读取 8–12 个；使用模型自带 MTP 块的草稿且稠密行用 6 位时，俄语问题每秒生成 14.4 个 token，代码 19.1 个，而 llama.cpp 最高为 5.0 个。
 - 混合专家模型 Qwen3-30B-A3B 可直接使用其 Q4_K_M GGUF 在 [AArch64](aarch64/README.zh-CN.md#qwen3-30b-a3b-混合专家模型) 上运行：在 CM3588 上借助 RK3588 的 NPU，提示词速度为每秒 51–54 个 token，是 Ollama 的 2.8–3.0 倍，生成最高每秒 10.1 个 token。
 - LM head 独立的 Qwen3-8B，[使用 Q4_0](aarch64/README.zh-CN.md#qwen3-8b)：在 CM3588 的四个 A76 上每秒解码 5.2 个 token，比 llama.cpp 的 Q4_0 快 27%。
 - 使用 Q8_0 以及 [4 位 Q4_0 和 Q4_K](aarch64/README.zh-CN.md#q4_0-与-q4_k-权重) 权重的稠密 Qwen3 模型：在四个 Cortex-A76 上解码比 Q8_0 最多快 61%；在一个和四个 A76 以及四个 A55 上，[Q4_K 的解码快于 llama.cpp 的 Q4_K](aarch64/README.zh-CN.md#q4_k-解码)，分别快 13%、11% 和 61%（Qwen3-0.6B）；其预填充在[四个 A76 上是 llama.cpp 的 1.9 倍](aarch64/README.zh-CN.md#a76-上的-q4_k-预填充)，在[四个 A55 上是 2.1 倍](aarch64/README.zh-CN.md#a55-上的-q4_k-预填充)。

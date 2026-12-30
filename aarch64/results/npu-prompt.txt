@@ -1081,3 +1081,34 @@
 # The server cuts ordinary questions into passes of 224 to 244 tokens, and those
 # do not change: twelve such questions were read in 98.4 and then 97.9 s
 # (-0.6%), which is within the spread of such a measurement.
+
+# 22. The end of a long prompt: the last layer where it is wanted, the MTP block's entries on the NPU (December 30).
+# One build, three orders by the flags of a request: F, all of the last layer and the block's entries by the threads
+# after it (bits 26 and 27); A, the passes of the last layer end at its cache (bit 27); N, and each of them makes the
+# entries of its whole blocks of four tokens, with five matmuls on the NPU (28.5 MiB of fp16 weights). The rest, the
+# last 8 to 11 positions always, stays with the threads. 24 questions of 1350 to 1654 tokens, 256 tokens of answer,
+# each in the three orders one after the other, which of them first in turn: the second and the third reading of a
+# question take 5.8% less than the first, probably as the n-gram table's rows are in memory by then. Every request
+# from 66 C or below, the engine as it serves (--wave auto --wave-from 512 --npu-att --gpu-direct, the 6-bit overlay,
+# drafts), no clock raised. Seconds, means; the difference with its error, by the questions:
+#                              F        A        N     N against F
+#   to the first token      9.242    9.073    9.144    -1.00% +- 0.27
+#   to the second          10.050    9.881    9.406    -6.35% +- 0.25
+#   to the 256th            26.47    26.33    25.85    -2.34% +- 0.16
+# From the first token to the second 808, 808 and 263 ms. Of the 35,348 tokens 29,932 were in passes that ended early.
+# The words and the logits are the same in the three orders of all 24. The passes of the answers after the first token:
+# 2417, 2425 and 2426 (N against F +0.37% +- 0.28, by the questions): the entries differ by rounding, and so do drafts.
+# Two documents in parts of 2048 tokens, once in each order, the table's pages dropped from memory before each reading;
+# seconds of the parts, the last one to the first token of the answer:
+#   2836 tokens    F 13.85  6.49                 N 12.82  6.22                 together  -6.4%
+#   6409 tokens    F 13.90 15.52 16.08  2.92     N 12.94 14.20 14.75  2.99     together  -7.3%
+# To the second token of the answer -7.4% and -7.3%. There every part waited for its entries, not only the last one.
+
+# 23. The next part's rows of the n-gram table asked for while a part is read (December 30, before section 22). The same
+# two documents, once without and once with it, the table's pages dropped from memory before each; seconds of the
+# parts, the last one to the second token of the answer:
+#   2836 tokens    without 12.98  6.91                 with 12.96  6.65                 from the second part on  -3.8%
+#   6409 tokens    without 12.90 15.49 16.10  3.45     with 13.03 14.52 15.37  3.24     from the second part on  -5.4%
+# Page faults that had to read: 670 and 566, 1607 and 623. The logits and the answers are the same. (Both readings made
+# the block's entries for the last 256 positions alone, an order that was tried there and is not in the code: with it
+# the answers of the 24 questions measured beside them took 12% more passes.)

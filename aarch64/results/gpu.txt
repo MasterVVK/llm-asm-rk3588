@@ -446,3 +446,23 @@
 # Tried beside it and not in the code: inputs and outputs of the NPU's matmuls in lines of 4 tokens (the threads'
 # steps 0.8 s shorter, the NPU's jobs longer by more than that); the mixers of the streams on the GPU in all layers
 # (slower) or in the first eight alone (no gain).
+
+# 32. The order of section 31 from the first layer on (kernels xq8_diq and diq_gu for gate and up in IQ4_XS), in runs of
+# 1121 to 2048 tokens (December 29 and 30). Both orders in one load of the engine, by flag bit 25 of a request.
+# A prompt of 2048 tokens, by a trace: layers 0 to 7 took 2.57 s instead of 2.77, with the GPU at work for 86% of them
+# instead of 27%; layers 8 to 39 took 9.30 s instead of 9.26.
+# Fifty chat questions of 1295 to 1843 tokens (23 Russian, 16 English, 11 code), 74,464 tokens, each in both orders,
+# which of them first in turn, every request from 66 C or below; then the same answer of up to 500 tokens, read the same
+# way after both. Seconds for all of them, KL from the exact calculation (float64) over the answers' 24,997 tokens:
+#   without     479.2 s    0.0236    the likeliest token the same in 96.08% of the places
+#   with        462.5 s    0.0233                                    95.98%
+#   -3.5% (Russian -3.1, English -3.7, code -3.9); the difference of the KL -0.0004 +- 0.0005, by the questions
+# The rule set before: the KL may grow by 0.0010 at most, its error 0.0005 at most, their sum with 1.645 errors 0.0015
+# at most, and the reading has to take 1.5% less, in no language more. Passed: by the KL not worse; more accurate is
+# not claimed.
+# Documents in parts of 2048 tokens, those of npu-prompt.txt section 20 with the same two questions, the same rule:
+#   up to 4096 tokens   25 documents    517.9 -> 506.0 s  -2.3%    0.0193 -> 0.0202, +0.0009 +- 0.0004
+#   4097 to 8192        28 documents   1234.9 -> 1211.0   -1.9%    0.0176 -> 0.0175, -0.0001 +- 0.0003
+# Both pass, the first with its sum at 0.00146 of 0.0015 and nearer to the exact logits in only 5 of the 25 documents.
+# For 2% that is not taken: the server sets bit 25 in chats with a document and for a text that it reads, or expects to
+# read, in parts.
