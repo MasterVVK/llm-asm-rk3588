@@ -124,20 +124,24 @@ S4="$SERVE --model $W/m.asmbin --mtp $W/m.asmbin.mtp"
 S2="$SERVE --model $W/m2.asmbin --mtp $W/m2.asmbin.mtp"
 PY="python3 $ROOT/tests"
 
+# sample_check in the quick list: on h.asmbin: m2.asmbin's largest logit is so far above the rest that every draw of every kind is that token
+# (measured: "1 different ones", answers of 0 tokens), and a top-k that leaves one token too many passes there
+# sample_check in the full list: m.asmbin has the weakness of m2.asmbin: 2 different tokens in 28 draws, a second one only at temperature 2.5
+# and 3 (measured). This line stays for the drafts of four layers; the rules are tested by sample_check_head, on h.asmbin
+# (no comment lines inside the two lists: each line there is a test)
 # name | environment | command        (the longest first: the workers take them in turn)
 if [ $QUICK = 1 ]; then
 cat > "$W/list" <<EOF
 tokenizer_check||$PY/tokenizer_check.py model $E $W/m.asmbin --every 16 --jobs 1
 tokenizer_nfc||$PY/tokenizer_check.py model $E $W/n.asmbin --every 16 --jobs 1
 mtp_budget||$PY/mtp_budget.py $E -m $W/e.asmbin -t $TH --kv f16 --mtp $W/e.asmbin.mtp
-# on h.asmbin: m2.asmbin's largest logit is so far above the rest that every draw of every kind is that token
-# (measured: "1 different ones", answers of 0 tokens), and a top-k that leaves one token too many passes there
 sample_check||$PY/sample_check.py --quick --drafts "--mtp $W/h.asmbin.mtp --mtp-spec --mtp-draft 3" --drafts "--head-pq $W/h.apq3" --drafts "--head-pq $W/h.apq3 --mtp $W/h.asmbin.mtp --mtp-spec --mtp-draft 3" $E $W/h.asmbin -t $TH -c 1024 --kv f16
 serve_joint|IDS=$W/ids2 RUNS=8 TOKENS=12|$PY/serve_joint.py $E $M2 -c 1024 --talks 4
 joint_whole_keep|WORDS=$W/ids_cyr|$PY/joint_whole.py $E -m $W/k.asmbin --mtp $W/k.asmbin.mtp --mtp-spec --mtp-draft 3 --head-pq $W/k.apq3 -t $TH -c 1024 --talks 4 --keep-script 1000
 serve_joint_keep|IDS=$W/ids_cyr RUNS=8 TOKENS=12|$PY/serve_joint.py $E -m $W/h.asmbin -t $TH --kv f16 --mtp $W/h.asmbin.mtp --mtp-spec --head-pq $W/h.apq3 -c 1024 --talks 4 --keep-script 1000
 serve_joint_fixed|IDS=$W/ids_cyr RUNS=8 TOKENS=12 DRAW=2|$PY/serve_joint.py $E -m $W/h.asmbin -t $TH --kv f16 --mtp $W/h.asmbin.mtp --mtp-spec --head-pq $W/h.apq3 -c 1024 --talks 4 --keep-script 1000
-serve_talks_one|IDS=$W/ids2 RUNS=40|$PY/serve_talks.py $E $M2 -c 263 -- $E $M2 -c 263 --talks 1
+serve_talks_one|IDS=$W/ids2 RUNS=14|$PY/serve_talks.py $E $M2 -c 263 -- $E $M2 -c 263 --talks 1
+talks_sys||$PY/talks_sys.py $E $M2 -c 1024
 ref_check||$PY/ref_check.py $E $W/m2.asmbin -t 1 -c 1024 && $PY/ref_check.py $E $W/m2.asmbin -t 2 -c 1024 --kv f16
 mtp_ref_check|SEEDS=8|$PY/mtp_ref_check.py $E $W/e.asmbin -t $T2 -c 1024
 script_check|HEAD=$W/h.apq3|$PY/script_check.py $E $W/h.asmbin -t $T2 -c 1024
@@ -165,6 +169,11 @@ else
 cat > "$W/list" <<EOF
 serve_soak|ROUNDS=12 WARM=3|$PY/serve_soak.py $S4 --ctx 2048 --talks 6 --together 4 --port $((PORT + 4)) --docs $W/docs -- -t $TH --kv f16
 serve_talks|IDS=$W/ids RUNS=40|$PY/serve_talks.py $E $M4 -c 1024 -- $E $M4 -c 1024 --talks 3
+joint_whole_keep|WORDS=$W/ids_cyr|$PY/joint_whole.py $E -m $W/k.asmbin --mtp $W/k.asmbin.mtp --mtp-spec --mtp-draft 3 --head-pq $W/k.apq3 -t $TH -c 1024 --talks 4 --keep-script 1000
+serve_joint_keep|IDS=$W/ids_cyr|$PY/serve_joint.py $E -m $W/h.asmbin -t $TH --kv f16 --mtp $W/h.asmbin.mtp --mtp-spec --head-pq $W/h.apq3 -c 1024 --talks 4 --keep-script 1000
+serve_joint_fixed|IDS=$W/ids_cyr DRAW=2|$PY/serve_joint.py $E -m $W/h.asmbin -t $TH --kv f16 --mtp $W/h.asmbin.mtp --mtp-spec --head-pq $W/h.apq3 -c 1024 --talks 4 --keep-script 1000
+serve_talks_one|IDS=$W/ids2 RUNS=40|$PY/serve_talks.py $E $M2 -c 263 -- $E $M2 -c 263 --talks 1
+talks_sys||$PY/talks_sys.py $E $M2 -c 1024
 serve_cut|IDS=$W/ids|$PY/serve_cut.py $E $M4 -c 10400
 serve_words|PORT=$((PORT + 2))|$PY/serve_words.py $S4 --ctx 2048 --talks 6 --together 4 -- -t $TH --kv f16
 serve_files|IDS=$W/ids DOC=70 KEEP=$W/files|$PY/serve_files.py $E $M4 -c 1024
@@ -174,8 +183,6 @@ serve_together|PORT=$((PORT + 1))|$PY/serve_together.py $S4 --ctx 2048 --talks 6
 serve_typing||$PY/serve_typing.py $S4 --ctx 2048 --talks 3 --port $((PORT + 3)) -- -t $TH --kv f16
 serve_joint|IDS=$W/ids DRAW=1|$PY/serve_joint.py $E $M4 -c 1024 --talks 4
 serve_parts|IDS=$W/ids|$PY/serve_parts.py $E $M4 -c 1024 -- $E $M4 -c 1024 --talks 2
-# m.asmbin has the weakness of m2.asmbin: 2 different tokens in 28 draws, a second one only at temperature 2.5
-# and 3 (measured). This line stays for the drafts of four layers; the rules are tested by sample_check_head, on h.asmbin
 sample_check||$PY/sample_check.py --drafts "--mtp $W/m.asmbin.mtp --mtp-spec --mtp-draft 3" $E $W/m.asmbin -t $TH -c 1024 --kv f16
 sample_check_head||$PY/sample_check.py --drafts "--mtp $W/h.asmbin.mtp --mtp-spec --mtp-draft 3" --drafts "--head-pq $W/h.apq3" --drafts "--head-pq $W/h.apq3 --mtp $W/h.asmbin.mtp --mtp-spec --mtp-draft 3" $E $W/h.asmbin -t $TH -c 1024 --kv f16
 mtp_budget||$PY/mtp_budget.py $E -m $W/e.asmbin -t $TH --kv f16 --mtp $W/e.asmbin.mtp
