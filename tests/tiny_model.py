@@ -13,6 +13,10 @@ that are exact: class Random). Nothing else is needed than numpy.
 The sizes that the engine takes: --dim a multiple of 256 (with --ple: 2048 only), --head-dim 128 or 256,
 --low-rank and --shared multiples of 64 and 32. 256 x 128 with a vocabulary of 1024 is 23 MiB and runs at some
 tokens a second under qemu-aarch64; "--dim 2048 --low-rank 64 --ple" is 170 MiB.
+A test that compares logits takes a --dim that is a multiple of 512 and --head-dim 256, as tests/run_all.sh
+does: the kernels work on 512 values at a time, and with another --dim (256, 768) or --head-dim 128 the sums
+depend on how a prompt is cut into passes and on what the process has read before (measured with 256: up to 8.6
+between 33 tokens whole and as 32 and 1; with 512, 1024 and 2048: nothing).
 
 The tokenizer is a real one, and it is the same for every seed:
   * the tokens 0 .. 255 are the single bytes;

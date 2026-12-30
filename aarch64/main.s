@@ -2501,6 +2501,10 @@ srv_reuse:
         csel    x14, x14, x10, hi
         cmp     x14, x23
         csel    x14, x14, x23, lo
+        ADR_L   x9, srv_all_n           // (and no further than the talk's tokens
+        ldr     x10, [x9]               // go: what srv_toks has after them is of
+        cmp     x14, x10                // an earlier prompt)
+        csel    x14, x14, x10, lo
         ldr     x12, [x25, #CTX_BUF_PROMPT]
 1:      cmp     x19, x14
         b.hs    2f
@@ -3035,6 +3039,9 @@ rows_back:
 // void rows_free(void *rows x0, uint64 bytes x1): the whole pages of the rows,
 // of that many bytes each, from ROWS_KEPT on (rows_free_ab: from x2 to x3 - 1)
 // back to the system: they read as zeros then. x25 as in main.
+// ROWS_ZERO (tests/run_all.sh, as --defsym): zeros written there instead, for
+// an emulator whose madvise leaves the pages as they were (qemu-user 6.2 does):
+// a state that points at rows given back goes unnoticed there otherwise.
 rows_free:
         mov     x2, #ROWS_KEPT
         ldr     x3, [x25, #CTX_MAX_SEQ]
@@ -3046,8 +3053,14 @@ rows_free_ab:
         and     x10, x10, #~4095
         subs    x1, x10, x0
         b.ls    1f
+        .ifdef ROWS_ZERO
+2:      stp     xzr, xzr, [x0], #16
+        subs    x1, x1, #16
+        b.hi    2b
+        .else
         mov     x2, #MADV_DONTNEED
         b       sys_madvise
+        .endif
 1:      ret
 
 // uint64 pr_nologits(void) -> x0: whether the prompt runs without logits, and
@@ -3594,7 +3607,8 @@ smp_report:
 
 // void srv_snapshot(void): --serve, v6 and v7: the state after a prompt (x23
 // tokens) into SLOT_LAST, its tokens into srv_toks; the snapshot that it left on
-// its way (q35_cut) is one from now on
+// its way (q35_cut) is one from now on, and none stays after more tokens than
+// the prompt had
 srv_snapshot:
         stp     x29, x30, [sp, #-16]!
         ADR_L   x9, srv_toks
@@ -3611,6 +3625,15 @@ srv_snapshot:
         str     x10, [x9, #8]
 2:      ADR_L   x9, srv_all_n
         str     x23, [x9]
+        ADR_L   x9, srv_slot            // a prompt that was stopped between its
+        mov     x11, #SRV_SLOTS         // parts short of a snapshot it did not
+3:      ldr     x10, [x9, #8]           // start from (one after all its tokens,
+        cmp     x10, x23                // without srv_same): the rows before
+        csel    x10, x10, xzr, ls       // that one are gone, and so is it
+        str     x10, [x9, #8]
+        add     x9, x9, #16
+        subs    x11, x11, #1
+        b.ne    3b
         mov     x0, #SLOT_LAST
         mov     x1, x23
         bl      srv_save_slot
