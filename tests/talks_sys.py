@@ -1,22 +1,41 @@
 #!/usr/bin/env python3
-"""talks_sys.py ENGINE_CMD: a state that one talk hands to another (aarch64/talks.s, tk_give_up: SLOT_SYS of a talk that
-is given up goes to a talk that begins with the same tokens) is only handed on when the tokens are the same.
+"""talks_sys.py ENGINE_CMD: a state that one talk hands to another is only handed on when the tokens are the same
+(aarch64/talks.s: tk_same, tk_alike), at the bounds of that comparison.
 
-Where a state is moved from one talk into another existing one, the comparison of talks.s (tk_same) is the only one:
-main.s's srv_reuse compares the prompt with the tokens of the talk it is run in, not with those of the talk the state
-came from. tests/serve_talks.py has one text before the first turn of a user in all of its chats, so this comparison
-never says no there. Here it has to:
+Where a state is moved from one talk into another existing one, the comparison of talks.s is the only one: main.s's
+srv_reuse compares the prompt with the tokens of the talk it is run in, not with those of the talk the state came
+from. That happens in two places:
+  tk_give_up: SLOT_SYS (the state before the first turn of a user) of a talk that is given up goes to a talk that
+    begins with the same tokens and has none;
+  talk_pick, tk_take: a prompt that is run in the place of its talk starts from a state of another talk that is
+    further on than its own ones.
+tests/serve_talks.py has one text before the first turn of a user in all of its chats, so tk_give_up's comparison
+never says no there. The cases here (each with an engine of its own, --talks 2 or 3; S: 80 tokens, W: 100):
 
-  A: 80 tokens before <|im_start|>user (a state after them is kept: SLOT_SYS), a short question;
-  B: 10 other tokens before it (too few for such a state), a question of 150 tokens;
-  C: a short chat. With --talks 2 it takes A's place, and A is given up: its SLOT_SYS must not go to B.
-  B2: B's first 90 tokens and another end. It may start after 80 tokens only from a state that is B's.
+  give up, another text     A = S' + a chat, B = 10 tokens + a long chat, C; A is given up. B2 = B's first 90 tokens
+                            and another end: not from a state after 80 tokens (that would be A's)
+  give up, the same text    A = S + a chat, B = S + a short chat (it takes A's SLOT_SYS), C; B is given up and its
+                            SLOT_SYS goes to A. A2 = S and other words: 80 tokens not run (the count of the state is
+                            the number of tokens in common: the bound "no more than")
+  give up, the last differs A = S but for its last token, and words (no chat: no SLOT_SYS), B = S + a short chat, C; B
+                            is given up. A2 = A's first 100 tokens and others: not from a state after 80 tokens
+  a new talk, the same text A = the first 60 tokens of S, B = S + a short chat, C (A, the shorter one, is given up).
+                            A2 = S and other words: a new talk from B's SLOT_SYS, 80 tokens not run. (The bound
+                            "the other talk's tokens end before the state's", tk_give_up's `cmp x9, x20`, is not
+                            reached from outside this way: of two talks the shorter one is given up first.)
+  take, the same text       T1 = W, T2 = W's first 80 tokens and others (a state after 80 is kept: SLOT_PREV). W once
+                            more: run in T1's place from T2's state, 80 tokens not run
+  take, one token fewer     T2 = W but for token 79, and words; T3 = T2's first 90 tokens and others (a state after 80
+                            of T3's tokens is kept); T1 = W, read from position 0 (so it keeps no state inside itself).
+                            W once more, in T1's place: the only state that is not past its end is the one after 80
+                            tokens of T3, of which 79 are in common: 0 tokens not run
 
-B2's answer and the logits after its prompt have to be those of an engine that reads B2 from position 0, and the engine
-has to say that none of B2's tokens were left out (a state after 80 of them would be A's).
+In every case the last request's answer and the logits after its prompt have to be those of an engine that reads it
+from position 0, and the tokens that the engine says it did not run have to be as said above. (With --dump-logits a
+prompt sent once more does not start after all of its tokens: main.s, pr_nologits.)
 
 ENGINE_CMD is a command line of `asm-llm -m MODEL ..` with a v7 file of tests/tiny_model.py (without --serve, --talks and
---dump-logits; under QEMU as well)."""
+--dump-logits; under QEMU as well). ONLY names some of the cases (a part of the name)."""
 import hashlib, os, random, struct, subprocess, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -68,19 +87,41 @@ class Engine:
         return self.p.wait()
 
 
-b_question = some(150)
-A, B, C = chat(some(80), some(20)), chat(some(10), b_question), chat(some(10), some(30))
-B2 = chat(B[:10], b_question[:77] + some(40))            # B's first 90 tokens: 10, <|im_start|>user\n, 77 of the question
-assert B2[:90] == B[:90] and B2[90] != B[90] and A[:80] != B[:80]
+S, W, V, U = some(80), some(100), some(40), some(30)
+other = lambda w: next(x for x in words if x != w)
+long_question = some(150)
+B_long = chat(some(10), long_question)
+S79 = S[:79] + [other(S[79])]                                      # S but for its last token
+A_raw = S79 + some(60)
+W79 = W[:79] + [other(W[79])]
+T2b = W79 + some(40)
+C = chat(some(10), some(30))
+# name, --talks, the requests, the last one's tokens not run: a number or a limit below which they have to be
+CASES = [
+    ("give up, another text", 2, [chat(some(80), some(20)), B_long, C, chat(B_long[:10], long_question[:77] + some(40))], ("<", 80)),
+    ("give up, the same text", 2, [chat(S, some(20)), chat(S, some(4)), C, S + some(30)], ("=", 80)),
+    ("give up, the last differs", 2, [A_raw, chat(S, some(4)), C, A_raw[:100] + some(30)], ("<", 80)),
+    ("a new talk, the same text", 2, [S[:60], chat(S, some(4)), C, S + some(30)], ("=", 80)),
+    ("take, the same text", 3, [W, W[:80] + V, W], ("=", 80)),
+    ("take, one token fewer", 3, [T2b, T2b[:90] + U, (W, FROM0), W], ("=", 0)),
+]
+only = os.environ.get("ONLY")
 bad = 0
 with tempfile.TemporaryDirectory() as tmp:
-    ref, eng = Engine([], "reference", tmp), Engine(["--talks", "2"], "talks", tmp)
-    for name, ids, flags in (("A", A, 0), ("B", B, 0), ("C", C, 0), ("B2", B2, 0)):
-        want, got = ref.ask(ids, flags=FROM0), eng.ask(ids, flags=flags)
-        ok = want[:2] == got[:2] and not (name == "B2" and got[2] >= 80)
+    ref = Engine([], "reference", tmp)
+    for name, talks, asked, (how, n) in CASES:
+        if only and only not in name: continue
+        eng = Engine(["--talks", str(talks)], "talks", tmp)
+        for i, ids in enumerate(asked):
+            ids, flags = ids if isinstance(ids, tuple) else (ids, 0)
+            got = eng.ask(ids, flags=flags)
+        want = ref.ask(ids, flags=FROM0)
+        ok = want[:2] == got[:2] and (got[2] == n if how == "=" else got[2] < n)
         bad += not ok
-        print(f"{name}: {len(ids)} tokens, {got[2]} not run, the answer {got[0]}: " + ("as it has to be" if ok else
-              f"WRONG, from position 0 the answer is {want[0]}, the logits {want[1][:8]} and not {got[1][:8]}"), flush=True)
-    codes = ref.end(), eng.end()
-print(f"wrong: {bad}, exit codes: {codes[0]} {codes[1]}")
-sys.exit(1 if bad or any(codes) else 0)
+        print(f"{name}: the last of {len(asked)} requests: {len(ids)} tokens, {got[2]} not run (has to be {how} {n}): " +
+              ("as it has to be" if ok else "WRONG" + ("" if want[:2] == got[:2] else
+               f", from position 0 the answer is {want[0]} and not {got[0]}, the logits {want[1][:8]} and not {got[1][:8]}")), flush=True)
+        bad += eng.end() != 0
+    bad += ref.end() != 0
+print(f"wrong: {bad}")
+sys.exit(1 if bad else 0)
