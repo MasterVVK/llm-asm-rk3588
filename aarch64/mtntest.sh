@@ -23,3 +23,4 @@ for f in "$OUT"/*.o; do
 done
 ld -static --gc-sections -z noexecstack -e mtn_test -o ../build/mtntest-arm64 "$T"/*.o
 ${QEMU:-qemu-aarch64} ../build/mtntest-arm64 "${1:-4}"
+${QEMU:-qemu-aarch64} ../build/mtntest-arm64 "${1:-4}" q5

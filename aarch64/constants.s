@@ -286,8 +286,9 @@
         .equ MS_HNORM, 16                       // eh_proj (an offset from the
         .equ MS_ENORM, 24                       // model's mapping, as the
         .equ MS_EH, 32                          // descriptors'), the head mixer
-        .equ MS_FIN, 40                         // (3 such offsets: q4_mix)
-        .equ MS_SZ, 64
+        .equ MS_FIN, 40                         // (3 such offsets: q4_mix), a row's
+        .equ MS_FILE, 64                        // place in the file less that in the
+        .equ MS_SZ, 72                          // repacked copy
         .equ GPU_MIN_HYB,       128             // v6, v7 with --gpu: prompts of less without
                                                 // the GPU (--gpu-min)
         .equ NPU_MIN_HYB,       34              // v6, v7: and prompts of less (--npu-min):

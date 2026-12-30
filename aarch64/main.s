@@ -1038,6 +1038,10 @@ _start:
         str     xzr, [x9]               // the CPU's passes (its buffers hold
         ADR_L   x9, mtp_from            // MAX_BATCH tokens)
         str     xzr, [x9]
+        ADR_L   x9, pf_cnt              // (and pf_report counts them only)
+        stp     xzr, xzr, [x9]
+        ADR_L   x9, mtn_cnt
+        str     xzr, [x9]
         ADR_L   x9, srv_most            // (in one go to where this part ends: the
         str     xzr, [x9]               // next request is back on the NPU)
         ADR_L   x1, tp_batch

@@ -3,8 +3,8 @@
 // (mtntest.sh; qemu-aarch64)
 //
 // A model of the real sizes with random weights is laid out in memory: the
-// MTP block's eh_proj, attention mixer and fused projection as Q8_0 rows and
-// their repacked copy, its norms, the indexer's rows, an embedding of a few
+// MTP block's eh_proj, attention mixer and fused projection as Q8_0 rows (with
+// a second argument Q5_K ones) and their repacked copy, its norms, the indexer's rows, an embedding of a few
 // words, random streams of a prompt. Then
 //   A  mtp_prefill makes the block's entries of positions 4 .. 115 as it does
 //      now (no pass noted: mtp_kv_batch, eight positions at a time);
@@ -169,6 +169,68 @@ h_q8:   stp     x29, x30, [sp, #-64]!
         strh    w0, [x19], #2
         subs    x23, x23, #1
         b.ne    3b
+        subs    x20, x20, #1
+        b.ne    1b
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+
+// void h_q5(void *rows x0, uint64 M x1, uint64 K x2, uint32 sbits w3): M
+// Q5_K rows of the file's form (matmulq4.s): K / 2 random bytes, a header per
+// 256 weights (d with the bits sbits - 0x800 | 10 random ones, dmin = 15.5 d,
+// sc_j = m_j random in 32 .. 63: w = d sc_j (q - 15.5)), K / 8 random bytes
+h_q5:   stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2
+        sub     w22, w3, #0x800
+1:      lsr     x23, x21, #4
+2:      bl      h_rnd
+        str     x0, [x19], #8
+        subs    x23, x23, #1
+        b.ne    2b
+        lsr     x23, x21, #8
+3:      bl      h_rnd
+        and     w9, w0, #0x3ff
+        orr     w9, w9, w22
+        fmov    s0, w9
+        str     h0, [x19]
+        fcvt    s0, h0
+        fmov    s1, #15.5
+        fmul    s0, s0, s1
+        fcvt    h0, s0
+        str     h0, [x19, #2]
+        lsr     x24, x0, #10
+        mov     x10, #0
+        mov     w11, #0
+4:      and     w12, w24, #15                   // sc_j & 15 | (m_j & 15) << 4
+        orr     w12, w12, w12, lsl #4
+        add     x13, x19, x10
+        strb    w12, [x13, #4]
+        ubfx    w12, w24, #4, #1                // sc_j >> 4: 2 or 3
+        orr     w12, w12, #2
+        lsl     w13, w10, #1
+        lsl     w12, w12, w13
+        orr     w11, w11, w12
+        lsr     x24, x24, #5
+        add     x10, x10, #1
+        cmp     x10, #8
+        b.lo    4b
+        orr     w11, w11, w11, lsl #16
+        str     w11, [x19, #12]
+        add     x19, x19, #16
+        subs    x23, x23, #1
+        b.ne    3b
+        lsr     x23, x21, #6
+5:      bl      h_rnd
+        str     x0, [x19], #8
+        subs    x23, x23, #1
+        b.ne    5b
         subs    x20, x20, #1
         b.ne    1b
         ldp     x23, x24, [sp, #48]
@@ -508,20 +570,27 @@ npu_mm_run:
         ldr     s1, =\span
         bl      h_f32
         .endm
-        .macro  Q8M off, m, k, sbits            // a random Q8_0 matrix at off and
-        ldr     x0, =\off                       // its repacked copy T_DELTA on
-        add     x0, x0, x20
+        .macro  MTM off, m, k, sbits            // a random matrix of the MTP file
+        ldr     x0, =\off                       // (mtp_dwt: Q8_0 or Q5_K) at off
+        add     x0, x0, x20                     // and its repacked copy T_DELTA on
         ldr     x1, =\m
         ldr     x2, =\k
         mov     w3, #\sbits
-        bl      h_q8
+        ADR_L   x9, mtp_dwt
+        ldr     w9, [x9]
+        cbz     w9, 771f
+        bl      h_q5
+        b       772f
+771:    bl      h_q8
+772:
         ldr     x0, =\off
         add     x0, x0, x20
         ldr     x1, =(\off + T_DELTA)
         add     x1, x1, x20
         ldr     x2, =\m
         ldr     x3, =\k
-        mov     w4, #0
+        ADR_L   x4, mtp_dwt
+        ldr     w4, [x4]
         bl      repack_rows
         .endm
 
@@ -606,6 +675,14 @@ mtn_test:
         str     x10, [x9, #MS_ENORM]
         ldr     x10, =O_EH
         str     x10, [x9, #MS_EH]
+        ldr     x10, =-T_DELTA
+        str     x10, [x9, #MS_FILE]
+        ldr     x10, [sp]                       // argv[2]: Q5_K rows, not Q8_0
+        cmp     x10, #3
+        cset    w10, hs
+        lsl     w10, w10, #2
+        ADR_L   x9, mtp_dwt
+        str     w10, [x9]
         mov     x10, #1
         ADR_L   x9, mtp_on
         str     x10, [x9]
@@ -640,10 +717,15 @@ mtn_test:
         str     x0, [x9]
 
         SAY     s_fill
-        Q8M     O_EH, T_DIM, (2 * T_DIM), 0x1800
-        Q8M     O_ADI, (T_LR + HC), (HC * T_DIM), 0x1000
-        Q8M     O_AUP, (HC * T_DIM), T_LR, 0x1000
-        Q8M     O_PROJ, (2 * (T_QD + T_KVD)), T_DIM, 0x1800
+        ADR_L   x9, mtp_dwt
+        ldr     w9, [x9]
+        cbz     w9, 1f
+        SAY     s_q5
+1:
+        MTM     O_EH, T_DIM, (2 * T_DIM), 0x1800
+        MTM     O_ADI, (T_LR + HC), (HC * T_DIM), 0x1000
+        MTM     O_AUP, (HC * T_DIM), T_LR, 0x1000
+        MTM     O_PROJ, (2 * (T_QD + T_KVD)), T_DIM, 0x1800
         ldr     x0, =O_EMB                      // the embedding: the file's rows
         add     x0, x0, x20
         mov     x1, #T_VOC
@@ -669,6 +751,10 @@ mtn_test:
         add     x22, x22, #1
         cmp     x22, #(T_N + 1)
         b.lo    1b
+        ADR_L   x0, h_toks2                     // the same in another list, as a
+        mov     x1, x21                         // state's
+        mov     x2, #((T_N + 8) * 4 / 16 * 16)
+        bl      h_copy
         ADR_L   x9, qsa_ring                    // the ring as the entries before
         ldr     x0, [x9]                        // left it: any values
         add     x0, x0, #(T_NL * QSA_R * QSA_D * 4)
@@ -884,7 +970,31 @@ mtn_test:
         mov     x1, x0
         ADR_L   x0, s_c1
         bl      h_check
-        ADR_L   x0, h_toks
+        mov     x0, #T_A                        // the notes hold for another list
+        mov     x1, #T_B                        // of the same IDs
+        ADR_L   x2, h_toks2
+        bl      mtn_look
+        sub     x1, x0, #((T_B - QSA_R) / QSA_B * QSA_B)
+        ADR_L   x0, s_cl1
+        bl      h_check
+        ADR_L   x2, h_toks2                     // and not with another ID in the
+        ldr     w22, [x2, #(4 * 90)]            // second pass
+        eor     w9, w22, #1
+        str     w9, [x2, #(4 * 90)]
+        mov     x0, #T_A
+        mov     x1, #T_B
+        bl      mtn_look
+        sub     x1, x0, #T_A
+        ADR_L   x9, h_toks2
+        str     w22, [x9, #(4 * 90)]
+        ADR_L   x9, mtn_rg                      // (it has dropped them)
+        ldr     x10, [x9]
+        add     x1, x1, x10
+        mov     x10, #2
+        str     x10, [x9]
+        ADR_L   x0, s_cl2
+        bl      h_check
+        ADR_L   x0, h_toks2
         mov     x1, #T_A
         mov     x2, #T_B
         bl      mtp_prefill
@@ -1144,6 +1254,7 @@ mtn_test:
 
         .section .rodata
 s_fill: .asciz  "mtntest: dim 2048, lr 256, 16 heads of 256 over 2 kv heads; random weights and streams\n"
+s_q5:   .asciz  "the MTP file's rows in Q5_K\n"
 s_thr:  .asciz  "threads of the pool: "
 s_blk:  .asciz  "the block of fp16 weights (npu_mtp): bytes "
 s_kinds: .asciz "\n"
@@ -1162,6 +1273,8 @@ s_rg2:  .asciz  " .. "
 s_jobs: .asciz  "jobs of the software NPU: "
 s_jobs2: .asciz ", products in 2^20: "
 s_c0:   .asciz  "passes still noted after mtp_prefill (0 wanted): "
+s_cl1:  .asciz  "the notes for the same IDs in another list: off by (0 wanted): "
+s_cl2:  .asciz  "the notes with one other ID: kept (0 wanted): "
 s_c1:   .asciz  "the ring after the passes, words that differ from before (0 wanted): "
 s_k:    .asciz  "K rows a pass made, against A (in 1e-6): rms of the values "
 s_v:    .asciz  "V rows a pass made, against A (in 1e-6): rms of the values "
@@ -1203,6 +1316,7 @@ h_cnt:  .skip   24
 h_none: .skip   8
 h_frame: .skip  QF_SZ
 h_toks: .skip   (T_N + 8) * 4
+h_toks2: .skip  (T_N + 8) * 4
         .balign 64
 h_ring0: .skip  QSA_R * QSA_D * 4
 h_rr:   .skip   QSA_R * QSA_D * 4

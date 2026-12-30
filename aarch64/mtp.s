@@ -377,6 +377,8 @@ mtp_repack:
         cmn     x0, #4096
         b.hi    9f
         mov     x23, x0                         // its repacked copy
+        sub     x9, x21, x23
+        str     x9, [x20, #MS_FILE]
         ldr     x24, [x19, #CTX_MMAP_BASE]
         sub     x25, x21, x24                   // entry - x25 = offset in the file
         sub     x26, x23, x27

@@ -43,7 +43,7 @@
 //
 // Not taken, and then all as before: a request with flag bit 27 (mtn_off), no
 // block of weights (no --npu, no --mtp,
-// no drafts asked for, rows in 6 or 5 bits, no memory: npu_mtp = 0), a pass on
+// no drafts asked for, no memory: npu_mtp = 0), a pass on
 // the threads (fb_npu: the CPU's run after a non-finite output too), fewer
 // than NPU_MIN_B positions in whole blocks, another talk's cache than that of
 // the passes before (mtn_bind), no room in mtn_rg, no memory for mtn_buf. A pass of
@@ -82,24 +82,41 @@ mtn_reset:
 // makes all of them, a: none noted, or not for this text: another K cache,
 // other blocks' keys or other IDs than the passes had. Else the begin of the
 // block QSA_R positions before b, at least a: the ring's slots are then
-// those of the last positions, in order. Leaf, x9-x14.
+// those of the last positions, in order. The IDs may be another list of the
+// same ones, a state's (srv_entries): each entry has read the next token's.
+// Leaf, x9-x16.
 mtn_look:
         ADR_L   x9, mtn_rg
-        ldr     x10, [x9]
+        ldr     x10, [x9], #8
         cbz     x10, 9f
-        ADR_L   x10, g_ctx
-        ldr     x11, [x10, #CTX_BUF_K_CACHE]
-        ldr     x12, [x10, #CTX_N_LAYERS]
-        ADR_L   x13, qsa_pk
-        ldr     x12, [x13, x12, lsl #3]
-        ADR_L   x10, mtn_bind
-        ldr     x14, [x10, #MB_K]
-        cmp     x14, x11
-        ldr     x14, [x10, #MB_QK]
-        ccmp    x14, x12, #0, eq
-        ldr     x14, [x10, #MB_TOKS]
-        ccmp    x14, x2, #0, eq
+        ADR_L   x11, g_ctx
+        ldr     x12, [x11, #CTX_BUF_K_CACHE]
+        ldr     x13, [x11, #CTX_N_LAYERS]
+        ADR_L   x14, qsa_pk
+        ldr     x13, [x14, x13, lsl #3]
+        ADR_L   x11, mtn_bind
+        ldr     x14, [x11, #MB_K]
+        cmp     x14, x12
+        ldr     x14, [x11, #MB_QK]
+        ccmp    x14, x13, #0, eq
+        b.ne    4f
+        ldr     x11, [x11, #MB_TOKS]
+        cmp     x11, x2
         b.eq    1f
+2:      ldp     x13, x14, [x9], #16             // a pass: its first position, the one
+        cmp     x14, x1                         // after its last
+        b.hi    4f
+3:      add     x13, x13, #1
+        ldr     w15, [x11, x13, lsl #2]
+        ldr     w16, [x2, x13, lsl #2]
+        cmp     w15, w16
+        b.ne    4f
+        cmp     x13, x14
+        b.lo    3b
+        subs    x10, x10, #1
+        b.ne    2b
+        b       1f
+4:      ADR_L   x9, mtn_rg
         str     xzr, [x9]
         ret
 1:      subs    x14, x1, #QSA_R
@@ -148,7 +165,10 @@ mtn_gap:
 // any step of a pass it is put aside at each of its five matmuls (npu_mm_run:
 // fl_wait), and a later pass goes on after its k-th matmul only when this one
 // has (fl_pick); what it keeps over them is in its registers, in the slot's
-// record (mtn_s) and in the globals of a pass (fl_tab).
+// record (mtn_s) and in the globals of a pass (fl_tab). With the three that
+// the pass had before they are the eight of a whole pass, never more: so the
+// last pass, a whole one, still ends last, and the layer's end finds its
+// globals (flow.s).
 // It leaves buf_bxb, g_mm_b and tp_ab_b as the pass had them; the slot's
 // buf_binj and q4_inv and the NPU's buffers of the slot, which the pass needs
 // no more, are its scratch, with buf_bhr and qsa_kb (inside one step).

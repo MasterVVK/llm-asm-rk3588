@@ -160,10 +160,12 @@
         .equ NPU_KC_SH, 4                       // K of 16 N and more: the cores share
                                                 // the parts of K, not the rows
         .equ NPU_TASK_COST, 90000               // a core's task, npu_kind_cost: 6 us
-        .equ NPU_M_RT,  10                      // npu_conv_rec: the router's rows
+        .equ NPU_M_RT,  15                      // npu_conv_rec: the router's rows (no
+                                                // entry of npu_kinds)
         .equ NPU_T_R8,  5                       // its types: Q8_0 rows in the copy of
                                                 // 4-row groups; WT_Q6_0, WT_Q5_0: in
                                                 // 6 or 5 bits (npu_conv_r4)
+        .equ NPU_T_Q5K, 8                       // the MTP file's Q5_K rows (npu_conv_q4)
         .equ NPU_NK,    15                      // entries of npu_kinds: a layer's, PLE's
                                                 // (NPU_M_PLE), the MTP block's five
                                                 // (NPU_M_MTE ..)
@@ -1690,8 +1692,7 @@ npu_ple_alloc:
 // block's entries of a pass of the prompt (mtpn.s), entries NPU_M_MTE .. of
 // kinds, split for tiles of `tile` tokens, and npu_mtp = the bytes of their
 // block, which no layer has (as PLE's); 0 without them: no MTP block or no
-// drafts asked for (mtn_want), dense rows that are not Q8_0 (mtp_dwt), sizes
-// that do not fit.
+// drafts asked for (mtn_want), sizes that do not fit.
 // eh_proj (rows of [enorm ; hnorm_s], K = 2 dim) is two matmuls of K = dim:
 // E, its columns for enorm, once a token, and H, those for hnorm, once a
 // stream (HC rows a token), their sums added by the threads: 5 dim^2 products
@@ -1716,18 +1717,20 @@ npu_mtp_kinds:
         cmp     x9, #0
         ccmp    x10, #0, #4, ne
         b.eq    9f
-        ADR_L   x9, mtp_dwt             // the copy's rows in 6 or 5 bits: their
-        ldr     x9, [x9]                // entries on the threads
-        ldr     x10, [x19, #CTX_IS_Q4]
-        cmp     x9, #0
-        ccmp    x10, #0, #4, eq
-        b.eq    9f
-        ldr     x9, [x19, #CTX_DIM]     // npu_conv_r4: K a multiple of 64; the K
-        ldr     x10, [x19, #CTX_HC_LR]  // and V rows begin with a group of 16
+        ldr     x9, [x19, #CTX_IS_Q4]
+        cbz     x9, 9f
+        ldr     x9, [x19, #CTX_DIM]     // K a multiple of 64 (npu_conv_r4), of
+        ldr     x10, [x19, #CTX_HC_LR]  // 256 with Q5_K rows (npu_conv_q4)
         orr     x9, x9, x10
-        tst     x9, #63
-        b.ne    9f
-        ldr     x9, [x19, #CTX_Q_DIM]
+        ADR_L   x10, mtp_dwt
+        ldr     w10, [x10]
+        cmp     w10, #0
+        mov     x10, #63
+        mov     x11, #255
+        csel    x10, x10, x11, eq
+        tst     x9, x10
+        b.ne    9f                      // the K and V rows begin with a group
+        ldr     x9, [x19, #CTX_Q_DIM]   // of 16
         tst     x9, #15
         b.ne    9f
         add     x0, x20, #(NPU_M_MTE * NK_SZ)
@@ -1741,6 +1744,9 @@ npu_mtp_kinds:
         ldr     x10, [x20, #(NPU_M_MTE * NK_SZ + NK_KL)]
         cmp     x9, x10                 // whole parts
         cinc    x21, x21, ne
+        ldr     x9, [x20, #(NPU_M_MTE * NK_SZ + NK_KC)]
+        cmp     x9, #1                  // and one copy of the outputs, as with K
+        cinc    x21, x21, ne            // and V below (mtpn.s reads no other)
         add     x9, x20, #(NPU_M_MTE * NK_SZ)
         add     x10, x20, #(NPU_M_MTH * NK_SZ)
         mov     x11, #NK_SZ
@@ -1777,6 +1783,9 @@ npu_mtp_kinds:
         mov     x4, x22
         bl      npu_kind
         orr     x21, x21, x0
+        ldr     x9, [x20, #(NPU_M_MTK * NK_SZ + NK_KC)]
+        cmp     x9, #1
+        cinc    x21, x21, ne
         cbnz    x21, 9f
         mov     x9, #0                  // their places in the block, one after
         add     x10, x20, #(NPU_M_MTE * NK_SZ) // the other
@@ -1820,7 +1829,8 @@ npu_mtp_alloc:
 
 // void npu_mtp_conv(void): the rows of the MTP block's matmuls into that
 // block in fp16, by the pool, from the groups of 4 rows of the MTP file's
-// repacked copy (mtp_repack; Q8_0: npu_conv_r4): eh_proj as one matmul of
+// repacked copy (mtp_repack) when they are Q8_0 (npu_conv_r4), from the file's
+// own rows when they are Q5_K (npu_conv_q4): eh_proj as one matmul of
 // K = 2 dim whose first parts are E's and the others H's (npu_mtp_kinds), the
 // attention mixer's down and inject and its up, the K and V rows of the fused
 // projection
@@ -1838,8 +1848,13 @@ npu_mtp_conv:
         ADR_L   x9, g_mm_delta          // the copy
         ldr     x9, [x9]
         add     x21, x21, x9
-        ldr     x22, [x19, #CTX_N_LAYERS]
+        ADR_L   x9, mtp_dwt
+        ldr     w10, [x9]
         ADR_L   x9, mtp_st
+        cbz     w10, 1f
+        ldr     x10, [x9, #MS_FILE]     // Q5_K: in the file
+        add     x21, x21, x10
+1:      ldr     x22, [x19, #CTX_N_LAYERS]
         ldr     x0, [x9, #MS_EH]
         add     x0, x0, x21
         add     x1, x20, #(NPU_M_MTE * NK_SZ)
@@ -1861,7 +1876,8 @@ npu_mtp_conv:
         ldr     x2, [x1, #NK_K]
         bl      2f
         ldr     x0, [x19, #CTX_DIM]     // K's and V's rows: after those of Q
-        mov     w1, #0
+        ADR_L   x9, mtp_dwt
+        ldr     w1, [x9]
         bl      moe_rowbytes
         ldr     x9, [x19, #CTX_Q_DIM]
         mul     x0, x0, x9
@@ -1898,7 +1914,12 @@ npu_mtp_conv:
         ldr     x13, [x1, #NK_N]
         stp     x14, x13, [x11, #16]
         ldr     x12, [x1, #NK_KP]
+        ADR_L   x10, mtp_dwt
+        ldr     w10, [x10]
+        cmp     w10, #0
         mov     x10, #NPU_T_R8
+        mov     x14, #NPU_T_Q5K
+        csel    x10, x10, x14, eq
         stp     x12, x10, [x11, #32]
         ldr     x12, [x1, #NK_KL]
         ldr     x10, [x1, #NK_NR]
@@ -2198,6 +2219,8 @@ npu_conv_item:
         ldp     x1, x2, [x9]            // rows, K
         ldp     x3, x15, [x9, #16]      // fp16 block, N
         ldp     x16, x10, [x9, #32]     // K', weight type
+        cmp     x10, #NPU_T_Q5K
+        b.eq    npu_conv_q5k
         cmp     x10, #NPU_T_R8
         b.hs    npu_conv_r4
         cbnz    x10, npu_conv_q4
@@ -2546,12 +2569,21 @@ npu_conv_f:
 // and m_j, a word of their high bits: scripts/export_weights.py),
 // w = d * sc_j * q - dmin * m_j in fp32 (exact products), rounded once to
 // fp16. Registers as npu_conv_item; one block of 32 weights at a time.
+// npu_conv_q5k: the MTP file's Q5_K rows (NPU_T_Q5K): those of Q4_K for the
+// low 4 bits of q, then K / 8 bytes with the fifth ones: 8 per 64 weights,
+// whose byte 4 P + b holds that of weight 16 P + 4 k + b at bit 2 k and that
+// of weight 32 further at 2 k + 1 (matmulq4.s); zeros for the rows past the
+// file's, and the group's lines cleaned, as with Q8_0 rows.
 npu_conv_q4:
         cmp     x10, #3
         b.hs    npu_conv_f
-        stp     x19, x20, [sp, #-48]!
+npu_conv_q5k:
+        stp     x19, x20, [sp, #-64]!
         stp     x21, x22, [sp, #16]
         stp     x23, x24, [sp, #32]
+        ldr     x5, [x9, #56]           // rows in the file, of them from this
+        sub     x5, x5, x0, lsl #4      // group on (Q5_K)
+        str     x5, [sp, #48]
         ldp     x24, x9, [x9, #40]      // the type; K_l
         sub     x23, x16, x9
         mul     x23, x23, x0
@@ -2559,7 +2591,19 @@ npu_conv_q4:
         lsr     x9, x9, #5
         lsr     x4, x2, #1
         add     x4, x4, x2, lsr #4      // row stride
-        lsl     x5, x0, #4
+        cmp     x24, #NPU_T_Q5K
+        b.ne    1f
+        add     x4, x4, x2, lsr #3
+        mov     w5, #0x01010101         // the bits 2 k of k = 0 .. 3, 4 bytes
+        dup     v28.4s, w5              // each
+        lsl     w5, w5, #2
+        mov     v28.s[1], w5
+        lsl     w5, w5, #2
+        mov     v28.s[2], w5
+        lsl     w5, w5, #2
+        mov     v28.s[3], w5
+        movi    v29.16b, #16
+1:      lsl     x5, x0, #4
         madd    x1, x5, x4, x1          // row 16 g
         mul     x5, x5, x16
         add     x3, x3, x5, lsl #1      // group g of part 0
@@ -2573,7 +2617,13 @@ npu_conv_q4:
         movi    v31.16b, #8
         mov     x6, #0                  // row r of the group
 1:      madd    x12, x6, x4, x1         // its packed bytes
-        add     x13, x12, x2, lsr #1    // its scales or headers
+        cmp     x24, #NPU_T_Q5K
+        b.ne    11f
+        ldr     x13, [sp, #48]
+        cmp     x6, x13
+        b.lt    11f
+        ADR_L   x12, npu_zrow           // past the file's rows: zeros
+11:     add     x13, x12, x2, lsr #1    // its scales or headers
         add     x8, x3, x6, lsl #6      // its 64 bytes in block 0 of part 0
         mov     x11, #0                 // block b of the row
         mov     x5, x10                 // parts left
@@ -2594,6 +2644,7 @@ npu_conv_q4:
         ushr    v1.16b, v1.16b, #4
 5:      cmp     x24, #2
         b.eq    6f
+        b.hi    12f
         ldr     h6, [x13, x11, lsl #1]  // Q4_0: d
         sub     v0.16b, v0.16b, v31.16b // c - 8
         sub     v1.16b, v1.16b, v31.16b
@@ -2610,6 +2661,19 @@ npu_conv_q4:
         fmul    v4.8h, v4.8h, v6.h[0]
         fmul    v5.8h, v5.8h, v6.h[0]
         b       7f
+12:     add     x19, x13, x2, lsr #4    // Q5_K: the fifth bits of group b / 2
+        lsr     x20, x11, #1
+        ldr     d6, [x19, x20, lsl #3]
+        tbz     x11, #0, 13f
+        ushr    v6.8b, v6.8b, #1        // odd block: those at 2 k + 1
+13:     dup     v2.4s, v6.s[0]
+        dup     v3.4s, v6.s[1]
+        cmtst   v2.16b, v2.16b, v28.16b
+        cmtst   v3.16b, v3.16b, v28.16b
+        and     v2.16b, v2.16b, v29.16b
+        and     v3.16b, v3.16b, v29.16b
+        orr     v0.16b, v0.16b, v2.16b
+        orr     v1.16b, v1.16b, v3.16b
 6:      lsr     x19, x11, #3            // Q4_K: header of super-block b / 8,
         add     x19, x13, x19, lsl #4   // sub-block j = b % 8
         and     x20, x11, #7
@@ -2670,9 +2734,13 @@ npu_conv_q4:
         add     x6, x6, #1
         cmp     x6, #16
         b.lo    1b
+        mov     x0, x23                 // (.Lnc_clean's)
+        mov     x11, x9
+        cmp     x24, #NPU_T_Q5K
         ldp     x23, x24, [sp, #32]
         ldp     x21, x22, [sp, #16]
-        ldp     x19, x20, [sp], #48
+        ldp     x19, x20, [sp], #64
+        b.eq    .Lnc_clean
         ret
 
 // (x0, x1) npu_conv_rec(uint64 layer x0, uint64 m x1, uint64 *rec x2): the
