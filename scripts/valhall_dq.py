@@ -37,9 +37,12 @@ import valhall_emu as ve  # noqa: E402
 import valhall_qk as vq  # noqa: E402
 
 KERNEL = os.path.join(os.path.dirname(HERE), 'aarch64', 'shaders', 'mm_dq.vasm')
-SB = {'q4k': 576, 'q5k': 704}           # bytes of a super-block of 4 rows
+SB = {'q4k': 576, 'q5k': 704, 'iq4': 576}           # bytes of a super-block of 4 rows
 XSTEP = 2560                            # bytes of a super-block of a group of 8 slots' rows
 f32 = np.float32
+# a, b, c, d of the quartic that gives the IQ4_NL grid (mm_dq.vasm, iq4), fp16; 1409 = 1536 - 127
+POLY = (0x168A, 0x27CC, 0xBD73, 0x4E08)
+POLY0 = 0x6581
 
 
 # ---- weights -------------------------------------------------------------------
@@ -92,7 +95,8 @@ def split_rows(kind, xq, xs, xf):
     4-7 of the group) and lane parity p, at 32 h + 16 p. Lines 0-3, the int8: line j has the 4
     k-groups (4 int8) of parity p of the half's slot j ^ 2 p (q4k); or (q5k) lines 0 and 1 the
     first two of them of the lane's own slots 2 p, 2 p + 1 and of its partner's, lines 2 and 3
-    the last two. Line 4: xs, xf of the lane's own slots."""
+    the last two; or (iq4) as q4k, but for half 1 the k-groups in the order 1, 0, 3, 2. Line 4:
+    xs, xf of the lane's own slots."""
     n, K = xq.shape
     g, b = n // 8, K // 32
     x = xq.view(np.uint8).reshape(g, 2, 4, b, 8, 4)                      # [group][h][slot][sub][k-group][byte]
@@ -103,6 +107,9 @@ def split_rows(kind, xq, xs, xf):
         c = c.transpose(0, 3, 2, 1, 4, 5)                                # [group][sub][j][h][4][byte]
         if kind == 'q5k':                                                # [..][own, partner's][2][h][first, last][2]
             c = c.reshape(g, b, 2, 2, 2, 2, 2, 4).transpose(0, 1, 5, 2, 4, 3, 6, 7)
+        if kind == 'iq4':
+            c = c.copy()
+            c[:, :, :, 1] = c[:, :, :, 1][:, :, :, [1, 0, 3, 2]]
         out[:, :, :4, :, p] = c.reshape(g, b, 4, 2, 16)
         tab = np.ascontiguousarray(t[:, :, 2 * p:2 * p + 2].transpose(0, 3, 1, 2, 4))
         out[:, :, 4, :, p] = tab.view(np.uint8).reshape(g, b, 2, 16)
@@ -145,9 +152,14 @@ def make_batch(kind, M, K, slots, seed, extreme=False, modes='21'):
     rng = np.random.default_rng(seed)
     mats, xs_all, refs, pad = [], [], [], 8 if modes == '2' else 4
     for n in slots:
-        rows = (make_rows_extreme if extreme else vq.make_rows)(kind, M, K, rng)
-        q, sc, mn, d, dm = vq.decode_rows(kind, rows, M, K)
-        mats.append(vq.cpu_repack(kind, rows, M, K))
+        if kind == 'iq4':
+            rows = vq.make_rows_iq4(M, K, rng, extreme)
+            q, sc, d = vq.decode_iq4(rows, M, K)
+            mats.append(np.ascontiguousarray(vq.cpu_repack_iq4(rows, M, K)).reshape(-1).view(np.uint8))
+        else:
+            rows = (make_rows_extreme if extreme else vq.make_rows)(kind, M, K, rng)
+            q, sc, mn, d, dm = vq.decode_rows(kind, rows, M, K)
+            mats.append(vq.cpu_repack(kind, rows, M, K))
         assert mats[-1].size == M // 4 * (K // 256) * SB[kind]
         if extreme:
             x = vq.make_x_extreme(n, K, rng)
@@ -157,7 +169,7 @@ def make_batch(kind, M, K, slots, seed, extreme=False, modes='21'):
         xq, xs, xf = vq.quantize_x(x)
         idx = list(range(n)) + [n - 1] * (-n % pad)
         xs_all.append((xq[idx], xs[idx], xf[idx]))
-        refs.append(vq.reference(q, sc, mn, d, dm, xq, xs, xf))
+        refs.append(vq.reference_iq4(q, sc, d, xq, xs) if kind == 'iq4' else vq.reference(q, sc, mn, d, dm, xq, xs, xf))
     order = rng.permutation(len(slots))
     offsets, parts, at = [0] * len(slots), [], 0
     for i, e in enumerate(order):
@@ -179,6 +191,9 @@ def make_batch(kind, M, K, slots, seed, extreme=False, modes='21'):
 def fau(kind, out, bufs, M):
     """The kernel's uniforms; bufs: weights, rows, work list (and the row table)."""
     masks = 0x0F0F0F0F | (0x3F3F3F3F << 32)
+    if kind == 'iq4':
+        return [out, *bufs[:3], M | (POLY0 * 0x10001 << 32), masks, SB[kind] | (XSTEP << 32),
+                sum(v << (16 * i) for i, v in enumerate(POLY))]
     return [out, *bufs[:3], M | (0x10101010 << 32), masks, SB[kind] | (XSTEP << 32), *bufs[3:]]
 
 
@@ -302,7 +317,7 @@ def check_saved(prefix, kind, M, K, S):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--type', choices=('q4k', 'q5k'), default='q4k')
+    ap.add_argument('--type', choices=('q4k', 'q5k', 'iq4'), default='q4k')
     ap.add_argument('--M', type=int, default=64)
     ap.add_argument('--K', type=int, default=512)
     ap.add_argument('--slots', default='5,12,1', help='pairs of each expert of the batch')

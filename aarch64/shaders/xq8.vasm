@@ -15,7 +15,8 @@
 ; store the four quarters of a line at once, and no line is written by two warps (as swq8
 ; with these rows).
 ;
-; Assembled with -DK=... (dim, 32 times a power of two).
+; Assembled with -DK=... (dim, 32 times a power of two); -DROWS=iq4 for mm_dq in IQ4_XS: half 1
+; has its k-groups in the order P + 2, P, P + 6, P + 4 (its lanes compute the codes of these first).
 ;
 ; Launch:
 ;   SPD   .regs 64, flush-to-zero mode 0 (word 0 = 0x00000018), preload r60
@@ -35,6 +36,9 @@
 .ifndef K
 .set K 2048
 .endif
+.ifndef ROWS
+.set ROWS "q4k"
+.endif
 .set NB {K >> 5}
 .set LB 0
 .rept 12
@@ -46,7 +50,7 @@
 .error K must be 32 times a power of two, 256 or more
 .endif
 .meta E {K}
-.meta rows q4k
+.meta rows {ROWS}
 .meta group_bytes {10 * K}
 .meta threads_per_slot {NB}
 
@@ -87,6 +91,14 @@
     CSEL.u32.eq r{8 + \i}, r40, 0x0, r{2 * \i}, r{2 * \i + 1}
     CSEL.u32.eq r{12 + \i}, r40, 0x0, r{2 * \i + 1}, r{2 * \i}
 .endr
+.if ROWS == "iq4"
+    ; half 1: the k-groups in pairs the other way round
+.irp i, 0, 2, 4, 6
+    CSEL.u32.eq r18, r41, 0x0, r{8 + \i}, r{9 + \i}
+    CSEL.u32.eq r{9 + \i}, r41, 0x0, r{9 + \i}, r{8 + \i}
+    MOV.i32 r{8 + \i}, r18
+.endr
+.endif
     ; block b of the group at out + 10 K o + 320 b: line e at + 32 h + 16 u, line e + 2 at
     ; + 32 h + 16 (1 - u); xs, xf: line 4 at + 32 h + 16 u + 8 e
     IADD_IMM.i32 r30, 0x0, #{10 * K}

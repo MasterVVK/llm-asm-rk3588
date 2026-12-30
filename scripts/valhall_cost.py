@@ -38,12 +38,12 @@ def jobs(name, src, d):
         import valhall_qk as vq
         return [('4 slots', '64 rows x 32 k x 4 slots', d['K'] // 32,
                  lambda: vq.check(d['TYPE'], 64, d['K'], [4], 1, verbose=False, scatter=scatter))]
-    if name.startswith('dq'):
+    if name.startswith(('dq', 'diq')):
         import valhall_dq as vdq
         return [(f'{n} slots', f'{rows} rows x 64 k x {n} slots', 64 // rows * d['K'] // 64,
                  lambda n=n: vdq.check(d['TYPE'], 64, d['K'], [n], 1, scatter=scatter, verbose=False,
-                                       touch=d.get('TOUCH', 1)))
-                for n, rows in ((8, 16), (4, 32))]
+                                       touch=d.get('TOUCH', 1), modes='2' if d['TYPE'] == 'iq4' else '21'))
+                for n, rows in (((8, 16),) if d['TYPE'] == 'iq4' else ((8, 16), (4, 32)))]
     if name.startswith('swq8'):
         import valhall_swq8 as vs
         n = 4 if d.get('ROWS', 'grouped') == 'grouped' else 8

@@ -102,7 +102,16 @@
 .set SB 704
 .set CNT 57
 .else
-.error TYPE must be q4k or q5k
+.if TYPE == "iq4"
+.set SB 576
+.set CNT 55
+.fau 7 poly fp16 a, b, c, d of the IQ4_NL grid's quartic
+.if OUT != "slots"
+.error TYPE iq4 has no OUT=scatter
+.endif
+.else
+.error TYPE must be q4k, q5k or iq4
+.endif
 .endif
 .endif
 .meta K {K}
@@ -274,6 +283,107 @@
     XLOAD1 {(\g + 1) % 4}, 0
 .endm
 
+; ---- iq4: the codes are looked up in the IQ4_NL grid, which no table of the GPU does. But the
+; grid is a quartic of the code c, rounded up: with fp16 a, b, c, d and every step rounded once,
+; (((a c + b) c + c) c + d) c + 1409 = 1536 + grid[c] for c = 0..15, and the last step's sum, whose
+; unit in the last place is 1, has the int8 in its low byte. Two codes a step. The lanes L and
+; L ^ 2 of mode 2 want the same codes, so each computes half of them, the k-groups h, h + 2 of its
+; parity (h its half), and gets the others from its partner (CLPER xor 2).
+
+; the loads of pair \g: the lane's 2 k-groups of codes (r54 = p + 2 h), as NEXT
+.macro NEXTI g
+    SHADDX.u64 [r52:r53], [r60:r61], [r54:r55].w0, shift:0x4
+.irp i, 0, 1
+    LOAD.i128.unsigned.slot1 @r{8 + 4 * \i}:r{9 + 4 * \i}:r{10 + 4 * \i}:r{11 + 4 * \i}, [r52:r53], offset:{64 + 128 * \g + 64 * \i}
+.endr
+    XLOAD \g, 0
+.endm
+
+; the sums of a sub-block, row by row, as PASS
+.macro PASSI s
+.irp r, 0, 1, 2, 3
+.irp i, 0, 1
+.if \s == 0
+    LSHIFT_AND.i32 r{52 + \i}, r{8 + 4 * \i + \r}, 0x0.b00, masks.w0
+.else
+    RSHIFT_AND.v4i8 r{52 + \i}, r{8 + 4 * \i + \r}, 0x07060504.b00, 0xFFFFFFFF
+.endif
+    V2U8_TO_V2F16 r{16 + 2 * \i}, r{52 + \i}.b01
+    V2U8_TO_V2F16 r{17 + 2 * \i}, r{52 + \i}.b23
+.endr
+.irp i, 0, 1, 2, 3
+    FMA.v2f16 r{20 + \i}, r{16 + \i}, poly.w0.h00, poly.w0.h11
+.endr
+.irp i, 0, 1, 2, 3
+    FMA.v2f16 r{20 + \i}, r{20 + \i}, r{16 + \i}, poly.w1.h00
+.endr
+.irp i, 0, 1, 2, 3
+    FMA.v2f16 r{20 + \i}, r{20 + \i}, r{16 + \i}, poly.w1.h11
+.endr
+.irp i, 0, 1, 2, 3
+    FMA.v2f16.rtp r{20 + \i}, r{20 + \i}, r{16 + \i}, dims.w1
+.endr
+.irp i, 0, 1
+    MKVEC.v2i8 r{52 + \i}, r{21 + 2 * \i}.b0, r{21 + 2 * \i}.b2, 0x0
+    MKVEC.v2i8 r{48 + 2 * \i}, r{20 + 2 * \i}.b0, r{20 + 2 * \i}.b2, r{52 + \i}
+    CLPER.i32.xor r{49 + 2 * \i}, r{48 + 2 * \i}, 0x3020100.b22
+.endr
+    IDPADD.v4s8 r52, r48, r32, 0x0
+    IDPADD.v4s8 r53, r48, r36, 0x0
+.irp i, 1, 2, 3
+    IDPADD.v4s8 r52, r{48 + \i}, r{32 + \i}, r52
+    IDPADD.v4s8 r53, r{48 + \i}, r{36 + \i}, r53
+.endr
+    CLPER.i32.xor r52, r52, 0x3020100.b11
+.if \r == 0
+    CLPER.i32.xor.wait2 r53, r53, 0x3020100.b11
+.else
+    CLPER.i32.xor r53, r53, 0x3020100.b11
+.endif
+    IDPADD.v4s8 r{40 + 2 * \r}, r48, r24, r52
+    IDPADD.v4s8 r{41 + 2 * \r}, r48, r28, r53
+.irp i, 1, 2, 3
+    IDPADD.v4s8 r{40 + 2 * \r}, r{48 + \i}, r{24 + \i}, r{40 + 2 * \r}
+    IDPADD.v4s8 r{41 + 2 * \r}, r{48 + \i}, r{28 + \i}, r{41 + 2 * \r}
+.endr
+.endr
+.endm
+
+; the float steps of sub-block \s of the pair: S = sc * d, acc += sum * (S * xs)
+.macro FLOATSI s
+.irp r, 0, 1, 2, 3
+    S8_TO_F32 r52, r{58 + \s}.b\r
+    FMA.f32 r52, r52, r{56 + (\r >> 1)}.h{\r % 2}, 0x0.neg   ; S
+    FMA.f32 r53, r52, r28, 0x0.neg
+    FMA.f32 r\r, r{40 + 2 * \r}, r53, r\r
+    FMA.f32 r53, r52, r30, 0x0.neg
+    FMA.f32 r{4 + \r}, r{41 + 2 * \r}, r53, r{4 + \r}
+.endr
+.endm
+
+; pair \g, as PAIR
+.macro PAIRI g
+    PASSI 0
+    LOAD.i128.unsigned.slot0 @r28:r29:r30:r31, [r62:r63], offset:{640 * \g + 256}
+    LOAD.i64.unsigned.slot0 @r58:r59, [r60:r61], offset:{8 * \g}
+.if \g == 0
+    LOAD.i64.unsigned.slot0 @r56:r57, [r60:r61], offset:32
+.endif
+    XLOAD \g, 1
+    CONVERT
+    FLOATSI 0
+    XLOAD1 \g, 1
+    PASSI 1
+    LOAD.i128.unsigned.slot0 @r28:r29:r30:r31, [r62:r63], offset:{640 * \g + 576}
+.if \g == 3
+    STEP 52, 53
+.endif
+    NEXTI {(\g + 1) % 4}
+    CONVERT
+    FLOATSI 1
+    XLOAD1 {(\g + 1) % 4}, 0
+.endm
+
 ; ---- q5k
 
 ; the loads of pair \g of the super-block at r60 and r62: its codes and fifth bits, the int8
@@ -433,11 +543,17 @@
     NEXT 0
     XLOAD1 0, 0
 .else
+.if TYPE == "iq4"
+    MOV.i32 r54, r44                    ; p + 2 h
+    NEXTI 0
+    XLOAD1 0, 0
+.else
     IADD_IMM.i32 r52, 0x0, #0x04030100
     IADD_IMM.i32 r53, 0x0, #0x02010302
     MUX.i32.int_zero r56, r52, r53, r54
     NEXT5 0
     LOAD.i128.unsigned.slot1.wait1 @r36:r37:r38:r39, [r62:r63], offset:64
+.endif
 .endif
     NOP.reconverge                      ; the loop head is a join point
 loop:
@@ -445,7 +561,11 @@ loop:
 .if TYPE == "q4k"
     PAIR \g
 .else
+.if TYPE == "iq4"
+    PAIRI \g
+.else
     PAIR5 \g
+.endif
 .endif
 .endr
     BRANCHZ.reconverge r{CNT}.h1, offset:loop

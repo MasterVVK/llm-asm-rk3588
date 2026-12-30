@@ -33,7 +33,7 @@ def workgroups(slots, K):
     return slots * (K // 32) // 64
 
 
-def check(K, slots, tokens, seed, verbose=True):
+def check(K, slots, tokens, seed, verbose=True, kind='q4k'):
     """Random rows through the kernel and split_rows -> failures."""
     rng = np.random.default_rng(seed)
     xq = rng.integers(-127, 128, (tokens, K), dtype=np.int8)
@@ -43,8 +43,8 @@ def check(K, slots, tokens, seed, verbose=True):
     assert rows.shape == (tokens, 5 * K // 4)
     table = rng.integers(0, tokens, slots, dtype=np.uint32)
     table[-1] = tokens - 1
-    want = vdq.split_rows('q4k', xq[table], xs[table], xf[table])
-    prog = va.assemble_file(KERNEL, {'K': K}, 'xq8')
+    want = vdq.split_rows(kind, xq[table], xs[table], xf[table])
+    prog = va.assemble_file(KERNEL, {'K': K, 'ROWS': kind}, 'xq8')
     meta = {'regs': '64', 'preload_mask': hex(prog.preload_mask()), 'wg_size': '64 1 1'}
     mem, guard = ve.Memory(), 4096
     inp, out, tab = mem.alloc(rows.nbytes), mem.alloc(want.nbytes + 2 * guard), mem.alloc(table.nbytes)
@@ -64,7 +64,7 @@ def check(K, slots, tokens, seed, verbose=True):
         fails += 1
         print('xq8: writes outside its groups')
     if verbose:
-        print(f'xq8: K {K}, {slots} slots of {tokens} tokens: kernel vs split_rows '
+        print(f'xq8 {kind}: K {K}, {slots} slots of {tokens} tokens: kernel vs split_rows '
               f'{"identical" if not fails else "FAILED"}')
     return fails
 
@@ -75,8 +75,9 @@ def main():
     ap.add_argument('--slots', type=int, default=32, help='a multiple of 8')
     ap.add_argument('--tokens', type=int, default=50)
     ap.add_argument('--seed', type=int, default=1)
+    ap.add_argument('--rows', choices=('q4k', 'iq4'), default='q4k')
     args = ap.parse_args()
-    sys.exit(1 if check(args.K, args.slots, args.tokens, args.seed) else 0)
+    sys.exit(1 if check(args.K, args.slots, args.tokens, args.seed, kind=args.rows) else 0)
 
 
 if __name__ == '__main__':

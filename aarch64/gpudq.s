@@ -19,14 +19,15 @@
 //         (one thread, cleaned), the rows are copied in groups of 4 with their
 //         scale tables, then the dispatch;
 //       - both kernels' outputs are compared bit for bit, and C of the experts
-//         with matmul_q4k_4x4b_u / matmul_q5k_4x4b_u, whose time is one
+//         with matmul_q4k_4x4b_u / matmul_q5k_4x4b_u / matmul_iq4xs_4x4b_u, whose time is one
 //         thread's of the CPU.
 //       GPU times are the GPU's timestamps around RUN_COMPUTE, clocks its
 //       cycles by them; GOPS counts a product and an addition per weight and
 //       pair (padding slots not). The means leave the first rep out; the last
 //       line is how much of the other reps' time the GPU was at work.
 // Keys:
-// - q5k=0|1     the matrices: Q4_K (default) or Q5_K
+// - q5k=0|1|2   the matrices: Q4_K (default), Q5_K or IQ4_XS (2: blocks of 8 slots
+//               only, so S a multiple of 8, and tiles=0)
 // - k=K m=M     input length (a multiple of 256, the kernels' own -DK; default
 //               2048) and rows (of 64; default 1024)
 // - mb=MB       MiB of experts (default 512, at most 1024)
@@ -237,10 +238,17 @@ dq_sizes:
         tst     x2, #63
         b.ne    8f
         ldr     x3, [x19, #DP_Q5K]
-        mov     x4, #576                        // a super-block of 4 rows
+        cmp     x3, #2
+        b.ne    1f
+        ldr     x4, [x19, #DP_TILES]
+        cbnz    x4, 8f
+        ldr     x4, [x19, #DP_SLOTS]
+        tst     x4, #7
+        b.ne    8f
+1:      mov     x4, #576                        // a super-block of 4 rows
         mov     x5, #704
-        cmp     x3, #0
-        csel    x4, x4, x5, eq
+        cmp     x3, #1
+        csel    x4, x4, x5, ne
         str     x4, [x20, #DV_SB]
         lsr     x5, x1, #8
         mul     x4, x4, x5
@@ -521,11 +529,22 @@ dq_weights:
         movi    v6.8h, #0x0F, lsl #8
         orr     v6.8h, #0xFF
         movi    v7.8h, #0x0C, lsl #8
+        ldr     x9, [x20, #DP_Q5K]
 3:      ldr     q5, [x0, #48]
         and     v5.16b, v5.16b, v6.16b
         add     v5.8h, v5.8h, v7.8h
         str     q5, [x0, #48]
-        add     x0, x0, x2
+        cmp     x9, #2
+        b.ne    31f
+        ldr     q5, [x0, #32]                   // IQ4_XS: scales -32 to 31, d at 32
+        and     v5.16b, v5.16b, v6.16b
+        add     v5.8h, v5.8h, v7.8h
+        ldp     q0, q1, [x0]
+        sshr    v0.16b, v0.16b, #2
+        sshr    v1.16b, v1.16b, #2
+        stp     q0, q1, [x0]
+        str     q5, [x0, #32]
+31:     add     x0, x0, x2
         subs    x1, x1, x2
         b.hi    3b
         bl      sys_clock_ns
@@ -674,13 +693,18 @@ dq_descs:
         ldr     x1, [x9, #(DQB_WORK + 8)]
         stp     x0, x1, [x12, #16]
         ldr     x0, =0x1010101000000000
+        ldr     x1, [x10, #DP_Q5K]              // IQ4_XS: its quartic's last constant
+        cmp     x1, #2
+        ldr     x1, =0x6581658100000000
+        csel    x0, x0, x1, ne
         orr     x0, x0, x14
         ldr     x1, =0x3F3F3F3F0F0F0F0F
         stp     x0, x1, [x12, #32]
         ldr     x0, [x9, #DV_SB]
         mov     x1, #2560
         orr     x0, x0, x1, lsl #32
-        stp     x0, xzr, [x12, #48]
+        ldr     x1, =0x4E08BD7327CC168A         // (IQ4_XS: the others)
+        stp     x0, x1, [x12, #48]
         add     x12, x11, #DQD_FAUT             // the tile kernel: out, tiles, rows,
         ldr     x0, [x9, #(DQB_OUTT + 8)]       // work, M | entries, the masks, the
         ldr     x1, [x9, #(DQB_TILES + 8)]      // steps
@@ -794,7 +818,26 @@ dq_rows:
         mov     x0, x22
         ldr     x2, [x20, #DP_K]
         ldr     x3, [x20, #DP_Q5K]
+        and     x3, x3, #1
         bl      gx_split8
+        ldr     x9, [x20, #DP_Q5K]
+        cmp     x9, #2
+        b.ne    5f
+        mov     x9, x22                         // IQ4_XS: the k-groups of half 1 in
+        ldr     x10, [x20, #DP_K]               // the order 1, 0, 3, 2 (xq8's)
+        lsr     x10, x10, #5
+3:      mov     x11, #4
+4:      ldp     q0, q1, [x9, #32]
+        rev64   v0.4s, v0.4s
+        rev64   v1.4s, v1.4s
+        stp     q0, q1, [x9, #32]
+        add     x9, x9, #64
+        subs    x11, x11, #1
+        b.ne    4b
+        add     x9, x9, #64
+        subs    x10, x10, #1
+        b.ne    3b
+5:
         ldr     x9, [x20, #DP_K]
         add     x9, x9, x9, lsl #2
         add     x22, x22, x9, lsl #1
@@ -1193,8 +1236,12 @@ dq_cpu:
         mov     x3, #0
         mov     x4, x24
         ldr     x9, [x20, #DP_Q5K]
-        cbnz    x9, 3f
+        cmp     x9, #1
+        b.eq    3f
+        b.hi    31f
         bl      matmul_q4k_4x4b_u
+        b       4f
+31:     bl      matmul_iq4xs_4x4b_u
         b       4f
 3:      bl      matmul_q5k_4x4b_u
 4:      bl      sys_clock_ns
@@ -1639,7 +1686,7 @@ dq_save:
         .balign 8
 // the keys: name, offset in dp, min, max
 dq_keys:
-        .quad s_dk_q5k, DP_Q5K, 0, 1, 0
+        .quad s_dk_q5k, DP_Q5K, 0, 2, 0
         .quad s_dk_k, DP_K, 256, 8192, 0
         .quad s_dk_m, DP_M, 64, 8192, 0
         .quad s_dk_mb, DP_MB, 1, IMPORT_MB_MAX, 0

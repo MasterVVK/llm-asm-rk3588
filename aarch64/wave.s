@@ -129,7 +129,29 @@
         .ifndef WV_LONG
         .equ WV_LONG,           1000
         .endif
+        .ifndef GD_IQ_FROM
+        .equ GD_IQ_FROM,        1121            // the runs whose IQ4_XS experts
+        .endif                                  // are the GPU's as well: of so
+        .ifndef GD_IQ_TO                        // many tokens (what was measured:
+        .equ GD_IQ_TO,          2048            // prompts of 1121 to 2024, a long
+        .endif                                  // text's parts of 2048), unless
+        .if     GD_IQ_TO < GD_IQ_FROM           // the request has bit 25
+        .error  "wv_choose: GD_IQ_TO"
+        .endif
+        .if     (GD_IQ_TO - GD_IQ_FROM) > 4095
+        .error  "wv_choose: GD_IQ_TO"
+        .endif
 wv_choose:
+        ldr     x9, =GD_IQ_FROM                 // (the tokens of the run, as
+        sub     x10, x11, x9                    // --wave-from's, before x11 is
+        cmp     x10, #(GD_IQ_TO - GD_IQ_FROM)   // changed; only who computes
+        cset    x10, ls                         // them changes: the imports go
+        ADR_L   x9, wv_iq_no                    // on whatever the run)
+        ldr     x9, [x9]
+        cmp     x9, #0
+        csel    x10, x10, xzr, eq
+        ADR_L   x9, gd_iq_on
+        str     x10, [x9]
         ADR_L   x9, wv_auto
         ldr     x9, [x9]
         cbz     x9, 9f
@@ -1076,6 +1098,9 @@ wv_auto: .skip  8                               // 1: --wave auto
 wv_most: .skip  8                               // fl_most as fl_init left it
 wv_span: .skip  8 * 4 * WV_G                    // WV_SPAN: ticks, 0: not known yet
 wv_np:  .skip   8                               // the prompt's parts, 0: none
+        .global gd_iq_on, wv_iq_no
+gd_iq_on: .skip 8                               // 1: this run's IQ4_XS experts on the GPU too
+wv_iq_no: .skip 8                               // a request's flag bit 25: not they
 wv_cur: .skip   16                              // 1: the layer's experts in parts, those
                                                 // of the layer before it
 wv_start: .skip 8                               // the prompt's first token

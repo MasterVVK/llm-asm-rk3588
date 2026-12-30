@@ -1600,6 +1600,8 @@ one type of down):
 | `swq8_dq4`, `swq8_dq5` | SwiGLU and its quantization (§12) | gate/up's outputs | down's rows |
 | `dq4_dn`, `dq5_dn` | down, Q4_K or Q5_K, 2048 × 512 | the packed weights, those rows, the work list | the slots' outputs, f32 |
 
+Layers whose gate/up are in IQ4_XS have `xq8_diq` and `diq_gu` in the places of the first two.
+
 The layouts of the weights, of the rows and of the work list, and the launch constants, are in
 the kernels' own headers. `dq4_dn_sc` and `dq5_dn_sc` scatter their outputs as §13 does (the
 engine does not use them), `dq4_gu_nt` is `dq4_gu` without TOUCH.
@@ -1632,6 +1634,24 @@ instructions:
 | `xq8_dq4`, 8 slots | 2304 |
 | `swq8_dq4`, `swq8_dq5`, 4 slots | 1604 |
 
+### IQ4_XS: the grid without a table
+
+A weight of `diq_gu` is a 4-bit code that names one of 16 int8 values, and the G610 has no
+table lookup for it. But the IQ4_NL grid is a quartic of the code c, rounded up:
+
+```
+(((a c + b) c + C) c + d) c + 1409      a, b, C, d in fp16, every step a fused one, rounded
+                                        to nearest, the last one towards +infinity
+```
+
+Between 1024 and 2048 the unit in the last place of fp16 is 1, so the last sum is 1536 +
+grid[c] and has the int8 in its low byte: four steps for two codes in fp16, and no conversion
+back. In mode 2 the lanes L and L xor 2 want the same codes: each computes half of them and
+takes the rest from the other (`CLPER` xor 2). For this
+the second half of a group's slots has its rows of x in another order (`xq8_diq`). The kernel
+has mode 2 alone. It needs 112.6 cycles of a core for the work that
+`dq4_gu` does in 75.1, both bound by the issue of instructions.
+
 ### Measured on the board
 
 `gputest dq` (one matrix of 64 experts a batch, 1000 MHz, the CPU idle), the rate in 10⁹
@@ -1654,6 +1674,10 @@ experts, whose tiles were made before:
 - `swq8_dq4` takes 5 % longer than the form for tiles (905,000 against 865,000 cycles for 4096
   slots).
 - 64 MiB of weights are imported and pinned in 53–69 ms (24–26 with huge pages).
+- `diq_gu` does 395–399 with 8 slots and 478 with 16, `dq4_gu` in the same run 370–388 and
+  646–648 (three repetitions of 100 batches each, SoC at 59 °C at most). With 8 slots both wait
+  for the weights. The CPU's kernel for IQ4_XS does 80 on one A76. The outputs had its bits in
+  every repetition.
 
 In the engine, beside the threads and the NPU, a batch of n blocks of 8 slots in g groups took
 about 270 + 60 n + 90 g µs at 1000 MHz, all four kernels together (the medians of least squares

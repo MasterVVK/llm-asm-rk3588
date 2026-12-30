@@ -40,6 +40,8 @@ c0 7b 00 00 00 c0 10 01    IADD_IMM.i32 r0, 0x0, #0x7B
 c0 37 05 04 00 c2 a1 00    MKVEC.v2i16 r2, 0x0.h0, r55.h1
 c0 30 05 00 00 f9 a1 00    MKVEC.v2i16 r57, 0x0.h0, r48.h0
 00 86 05 10 00 c1 a1 00    MKVEC.v2i16 r1, r0.h1, u3.w0.h0
+14 14 34 00 20 f0 bd 00    MKVEC.v2i8 r48, r20.b0, r20.b2, r52
+15 16 c0 00 70 f1 bd 00    MKVEC.v2i8 r49, r21.b1, r22.b3, 0x0
 02 03 0a 00 00 ca c2 00    IDPADD.v4s8 r10, r2, r3, r10
 02 03 0a 01 00 ca c2 00    IDPADD.v4u8 r10, r2, r3, r10
 02 03 c0 40 00 ca c2 00    IDPADD.v4s8.saturate r10, r2, r3, 0x0
@@ -52,6 +54,8 @@ c0 30 05 00 00 f9 a1 00    MKVEC.v2i16 r57, 0x0.h0, r48.h0
 15 16 14 22 00 d4 b3 00    FMA.v2f16 r20, r21, r22.h00, r20
 15 87 14 2e 00 d4 b3 00    FMA.v2f16 r20, r21, u3.w1.h11, r20
 15 16 17 dd 60 d4 b3 00    FMA.v2f16.rtz r20, r21.neg.h10, r22.abs.h11, r23.h10
+14 10 89 6a 00 d4 b3 00    FMA.v2f16.rtp r20, r20, r16, u4.w1
+10 8e 8e 23 00 d4 b3 00    FMA.v2f16 r20, r16, u7.w0.h00, u7.w0.h11
 15 16 c0 0a 07 d4 b3 00    FMA.v2f16.clamp_0_1 r20, r21.h00, r22, 0x0.neg
 14 15 00 00 00 d4 a4 00    FADD.f32 r20, r20, r21
 14 15 00 04 00 d4 a4 00    FADD.f32 r20, r20, r21.h0
@@ -62,6 +66,10 @@ c0 30 05 00 00 f9 a1 00    MKVEC.v2i16 r57, 0x0.h0, r48.h0
 0a 00 19 00 00 d5 90 00    U32_TO_F32 r21, r10
 0a 00 11 00 00 d5 90 00    U8_TO_F32 r21, r10.b0
 0a 00 11 30 00 d5 90 00    U8_TO_F32 r21, r10.b3
+3a 00 01 00 00 f4 90 00    S8_TO_F32 r52, r58.b0
+3a 00 01 20 00 f4 90 00    S8_TO_F32 r52, r58.b2
+34 00 13 00 40 d0 90 00    V2U8_TO_V2F16 r16, r52.b01
+34 00 13 00 e0 d0 90 00    V2U8_TO_V2F16 r16, r52.b23
 0a 00 0c c0 00 d5 90 00    F32_TO_S32.rtz r21, r10
 0a 00 1c 00 80 d5 90 00    F32_TO_U32 r21, r10.abs
 14 15 04 00 00 d7 a5 00    V2F32_TO_V2F16 r23, r20, r21

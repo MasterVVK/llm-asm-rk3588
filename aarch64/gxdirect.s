@@ -50,7 +50,7 @@
 // The rows are imported in the background after the start, GD_PIECE experts at
 // a time, by the same thread (every call of gpu.s is its own): a layer whose
 // rows are not all there yet runs without the GPU, as one whose types have no
-// kernel does (gate/up in IQ4_XS).
+// kernel does.
 //
 // A job that fails: its groups run on the threads (gd_finish), and the GPU
 // takes no more.
@@ -113,17 +113,19 @@
         .equ GDK_DN4,   3
         .equ GDK_DN5,   4
         .equ GDK_XQ,    5               // the rows of x for gate/up
-        .equ GDK_N,     6
         .equ GDK_SUM,   6               // a part's sums (ysum: gd_sum_init)
+        .equ GDK_GUI,   7               // gate/up in IQ4_XS, its rows
+        .equ GDK_XQI,   8
+        .equ GDK_N,     9
 
         .equ GDD_TSD,   0               // the descriptors' page (uncached):
         .equ GDD_SPD,   0x40            // TSD, each kernel's SPD, a batch's FAU
-        .equ GDD_FAU,   0x200           // tables: gate/up's, SwiGLU's, down's,
+        .equ GDD_FAU,   0x280           // tables: gate/up's, SwiGLU's, down's,
         .equ GDD_FAUN,  0x80            // the rows'
         .equ GDD_SET,   (5 * GDD_FAUN)  // and the sums'
         .equ GDT_BASE,  0x800           // in the sync object's page: a batch's
         .equ GDT_SET,   64              // start and end, time and cycles each
-        .if     GDD_SPD + 64 * (GDK_SUM + 1) > GDD_FAU || GDD_FAU + GD_SETS * GDD_SET > 4096 || GDT_BASE + GD_SETS * GDT_SET > EVT_GN
+        .if     GDD_SPD + 64 * GDK_N > GDD_FAU || GDD_FAU + GD_SETS * GDD_SET > 4096 || GDT_BASE + GD_SETS * GDT_SET > EVT_GN
         .error  "GD_SETS, GDK_N: the descriptors' page, the times'"
         .endif
 
@@ -175,7 +177,8 @@
         .equ GDC_WAIT,  64
         .equ GDC_E,     72              // pairs before their layer's last pass
         .equ GDC_SUM,   80              // tokens summed by the GPU
-        .equ GDC_N,     11
+        .equ GDC_IQ,    88              // pairs of layers with gate/up in IQ4_XS
+        .equ GDC_N,     12
 
         .equ MO_LIST,   0               // mo_st (moe.s)
         .equ MO_GRP,    8
@@ -219,6 +222,11 @@
         ldr     x11, [x15, #MO_DNW]
         cmp     x10, x11
         b.ne    \no
+        tbz     x12, #1, .Lgd_has_ok\@
+        ADR_L   x9, gd_iq_on
+        ldr     x9, [x9]
+        cbz     x9, \no
+.Lgd_has_ok\@:
         .endm
 
 // GD_SAY s: the string s to stderr
@@ -342,7 +350,7 @@ gd_init:
         str     x12, [x9, #8]
         add     x9, x23, x10
         add     x9, x9, x12
-        ldr     x10, =(8192 + CS_RING_SIZE + (GDK_N + 1) * (GD_KMAX + 4096) + 64 * RUN_MAX + 8192)
+        ldr     x10, =(8192 + CS_RING_SIZE + GDK_N * (GD_KMAX + 4096) + 64 * RUN_MAX + 8192)
         add     x9, x9, x10             // with the sync page, the descriptors,
         mov     x10, #RUN_MAX           // the sums and their first values,
         mul     x10, x10, x20
@@ -411,6 +419,8 @@ gd_init:
 4:      mov     x0, x24                 // SwiGLU's and down's of one type
         bl      gd_load
         add     x24, x24, #1
+        cmp     x24, #GDK_SUM           // (gd_sum_init)
+        cinc    x24, x24, eq
         cmp     x24, #GDK_N
         b.lo    4b
         ADR_L   x9, gd_kern
@@ -424,8 +434,12 @@ gd_init:
         csel    x13, x13, xzr, ne
         cmp     x12, #0
         csel    x14, x14, xzr, ne
+        ldp     x15, x16, [x9, #(8 * GDK_GUI)] // gate/up in IQ4_XS
+        cmp     x16, #0
+        csel    x15, x15, xzr, ne
         ADR_L   x9, gd_types
         stp     x13, x14, [x9]          // (0: layers of this type without)
+        str     x15, [x9, #16]
         orr     x13, x13, x14
         cmp     x10, #0
         ccmp    x13, #0, #4, ne
@@ -492,7 +506,25 @@ gd_init:
         lsr     x1, x1, #20
         bl      write_u64
         GD_SAY  gdm_mib
-        ADR_L   x9, gx_check            // --gpu-check is --gpu's: say so, its
+        ADR_L   x9, gd_types            // no kernels for gate/up in IQ4_XS:
+        ldr     x9, [x9, #16]           // such layers get no part of it, and
+        cbnz    x9, 3f                  // the logits are not those with them:
+        ldr     x9, [x19, #CTX_MOE_TAB] // said when the model has any
+        ldr     x10, [x19, #CTX_N_ALL]
+1:      ldr     w11, [x9, #MOE_TAB_TGU]
+        cmp     w11, #3
+        b.eq    2f
+        add     x9, x9, #32
+        subs    x10, x10, #1
+        b.ne    1b
+        b       3f
+2:      GD_SAY  gdm_iq
+        mov     x0, #2
+        ADR_L   x1, gx_kdir
+        ldr     x1, [x1]
+        bl      write_cstr
+        GD_SAY  gdm_iq1
+3:      ADR_L   x9, gx_check            // --gpu-check is --gpu's: say so, its
         ldr     x9, [x9]                // silence would pass for a success
         cbz     x9, 9f
         GD_SAY  gdm_chk
@@ -548,6 +580,8 @@ gd_load:
         ldr     x11, [x9, #CTX_EXP_DIM]
         cmp     x19, #GDK_GU
         ccmp    x19, #GDK_XQ, #4, ne
+        ccmp    x19, #GDK_GUI, #4, ne
+        ccmp    x19, #GDK_XQI, #4, ne
         csel    x23, x10, x11, eq
         cmp     x0, x23
         b.ne    8f
@@ -558,6 +592,7 @@ gd_load:
         cmp     x0, x9, lsl #1
         b.ne    8f
         cmp     x19, #GDK_XQ
+        ccmp    x19, #GDK_XQI, #4, ne   // (as many as GDK_XQ's: one source)
         b.eq    11f
         sub     x9, x19, #GDK_SW4
         cmp     x9, #(GDK_SW5 - GDK_SW4)
@@ -566,8 +601,14 @@ gd_load:
         bl      gd_meta_num
         cbz     x1, 8f
         ADR_L   x9, gd_tps
-        cmp     x19, #GDK_XQ
-        cset    x10, eq
+        cmp     x19, #GDK_XQI           // shared dispatch size belongs to XQ
+        b.ne    12f
+        ldr     x10, [x9, #8]
+        cmp     x0, x10
+        b.ne    8f
+        b       2f
+12:     cmp     x19, #GDK_XQ
+        cset    x10, hs
         str     x0, [x9, x10, lsl #3]
         b       2f
 1:      ADR_L   x0, gds_mout            // outputs by slots, not scattered
@@ -786,10 +827,12 @@ gd_tables:
         stp     x3, xzr, [x6, #16]
         str     x1, [x9]                // gate/up: 2 exp_dim rows
         stp     x0, x4, [x9, #16]
-        orr     x6, x14, x13, lsl #1
+        ldr     x7, =0x6581658100000000 // (IQ4_XS: the grid's quartic, mm_dq)
+        orr     x6, x7, x13, lsl #1
         stp     x6, x15, [x9, #32]
         add     x6, x16, #576
-        str     x6, [x9, #48]
+        ldr     x7, =0x4E08BD7327CC168A
+        stp     x6, x7, [x9, #48]
         stp     x1, x2, [x9, #GDD_FAUN] // SwiGLU
         ADR_L   x6, gx_sw_fau
         add     x7, x9, #(GDD_FAUN + 24)
@@ -1373,27 +1416,44 @@ gd_own:
         cbnz    x9, 1f
         ADR_L   x9, gd_all
         ldr     x9, [x9]
+        cbz     x9, 1f
+        ADR_L   x9, gd_iq_on
+        ldr     x9, [x9]
         cbnz    x9, gd_kernel
+        // Below the boundary IQ4_XS stays eligible for nx_plan as in svc7.
+        ADR_L   x9, g_ctx
+        ldr     x9, [x9, #CTX_MOE_TAB]
+        add     x9, x9, x0, lsl #5
+        ldr     w10, [x9, #MOE_TAB_TGU]
+        cmp     w10, #3
+        b.ne    gd_kernel
 1:      mov     x0, #0
         ret
 
 // uint64 gd_kernel(uint64 layer x0) -> x0: 1 when there are kernels for the
-// types of the layer's experts, x1: 1 when down is in Q5_K. Leaf, x9, x10.
+// types of the layer's experts, x1: bit 0 when down is in Q5_K, bit 1 when gate/up
+// are in IQ4_XS. Leaf, x9, x10.
 gd_kernel:
         ADR_L   x9, g_ctx
         ldr     x9, [x9, #CTX_MOE_TAB]
         add     x9, x9, x0, lsl #5              // the layer's entry
         mov     x0, #0
-        ldr     w10, [x9, #MOE_TAB_TGU]         // Q4_K
-        cmp     w10, #2
-        b.ne    1f
+        ldr     w1, [x9, #MOE_TAB_TGU]          // Q4_K, IQ4_XS
+        sub     w1, w1, #2
+        cmp     w1, #1
+        b.hi    1f
         ldr     w10, [x9, #MOE_TAB_TDOWN]       // Q4_K or Q5_K
         cmp     w10, #2
         ccmp    w10, #4, #4, ne
         b.ne    1f
-        ubfx    x1, x10, #2, #1
+        ubfx    x10, x10, #2, #1
         ADR_L   x9, gd_types
-        ldr     x9, [x9, x1, lsl #3]
+        cbz     x1, 2f
+        ldr     x9, [x9, #16]
+        cbz     x9, 1f
+        ADR_L   x9, gd_types
+2:      ldr     x9, [x9, x10, lsl #3]
+        orr     x1, x10, x1, lsl #1
         cmp     x9, #0
         cset    x0, ne
 1:      ret
@@ -1423,7 +1483,7 @@ gd_import:
         mov     x0, x21                 // types that have a kernel?
         bl      gd_kernel
         cbz     x0, 5f
-        mov     x24, x1                 // 1: Q5_K
+        and     x24, x1, #1             // 1: down in Q5_K
         ldr     x10, [x20, #CTX_DIM]    // an expert's bytes: gate/up's 2
         ldr     x11, [x20, #CTX_EXP_DIM] // exp_dim rows of dim, down's dim of
         mul     x10, x10, x11           // exp_dim; 9 / 16 a weight in Q4_K,
@@ -1516,6 +1576,9 @@ gd_import:
         b       8f
 3:      ldr     w9, [x23, #MOE_TAB_TDOWN] // the layer is ready
         ubfx    x9, x9, #2, #1
+        ldr     w10, [x23, #MOE_TAB_TGU]
+        sub     w10, w10, #2
+        orr     x9, x9, x10, lsl #1
         stp     x26, x9, [x13, #GDL_DN]
         ldr     x9, [x19, #48]
         stlr    x9, [x13]
@@ -2009,6 +2072,7 @@ gd_fill:
         str     x11, [x0, #(GDD_FAUN + 16)] // SwiGLU: the slots
         str     x10, [x0, #(2 * GDD_FAUN + 8)] // down
         ldr     x11, [x20, #GDJ_Q5]
+        and     x11, x11, #1
         mov     x12, #128
         mul     x11, x11, x12
         add     x11, x11, #576          // bytes of its super-block's 4 rows
@@ -2130,7 +2194,7 @@ gd_submit:
         stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
-        str     x23, [sp, #48]
+        stp     x23, x24, [sp, #48]
         mov     x19, x0
         bl      gd_set_fau
         mov     x20, x0
@@ -2145,11 +2209,17 @@ gd_submit:
         ldr     x22, [x19, #GDS_BL]
         ldr     x9, [x19, #GDS_JOB]
         ldr     x23, [x9, #GDJ_Q5]
+        lsr     x24, x23, #1            // 1: gate/up in IQ4_XS
+        and     x23, x23, #1
         ADR_L   x9, gd_tps              // the rows of x: its threads
         ldr     x9, [x9, #8]
         mul     x3, x22, x9
         lsr     x3, x3, #3
-        mov     x0, #GDK_XQ
+        add     x0, x24, x24, lsl #1
+        add     x0, x0, #GDK_XQ
+        .if     GDK_XQI != GDK_XQ + 3 || GDK_GUI != GDK_GU + 7
+        .error  "gd_submit: the kernels"
+        .endif
         add     x1, x20, #(3 * GDD_FAUN)
         mov     x2, #4
         bl      gd_emit
@@ -2157,7 +2227,8 @@ gd_submit:
         ldr     x9, [x9, #CTX_EXP_DIM]  // block
         lsr     x9, x9, #5
         mul     x3, x22, x9
-        mov     x0, #GDK_GU
+        neg     x0, x24                 // (GDK_GUI)
+        add     x0, x0, x24, lsl #3
         mov     x1, x20
         mov     x2, #8
         bl      gd_emit
@@ -2229,7 +2300,7 @@ gd_submit:
         add     x12, x12, x9
         str     x12, [x11]
         mov     x0, x20
-        ldr     x23, [sp, #48]
+        ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #64
@@ -2444,6 +2515,11 @@ gd_take:
         ldr     x9, [x19, #GDS_P]
         mov     x11, x9
         GD_ADD  GDC_P, x11
+        ldr     x12, [x19, #GDS_JOB]
+        ldr     x12, [x12, #GDJ_Q5]
+        tst     x12, #2
+        csel    x12, x11, xzr, ne
+        GD_ADD  GDC_IQ, x12
         ldr     x9, [x19, #GDS_JOB]
         ADR_L   x10, gd_ejob
         ldr     x12, [x9, #GDJ_W]
@@ -2592,6 +2668,8 @@ gdr_e:  ldr     x1, [x0, #GDC_E]
         b       gdr_num
 gdr_sum: ldr    x1, [x0, #GDC_SUM]
         b       gdr_num
+gdr_iq: ldr     x1, [x0, #GDC_IQ]
+        b       gdr_num
 gdr_all: ldr    x1, [x0, #GDC_ALL]
 gdr_num: mov    x0, #2
         b       write_u64
@@ -2691,10 +2769,13 @@ gd_knames:                              // name, the type's key, the type, the
         .quad   gdn_dn4, gds_mtype, gds_q4k, gds_mk
         .quad   gdn_dn5, gds_mtype, gds_q5k, gds_mk
         .quad   gdn_xq, gds_mrows, gds_q4k, gds_me
+        .quad   0, 0, 0, 0              // (GDK_SUM)
+        .quad   gdn_gui, gds_mtype, gds_iq4, gds_mk
+        .quad   gdn_xqi, gds_mrows, gds_iq4, gds_me
 gd_rep: .quad   gdr_s0, gdr_p, gdr_s1, gdr_all, gdr_s2, gdr_l, gdr_s3, gdr_g
         .quad   gdr_s31, gdr_b, gdr_s4, gdr_busy, gdr_s5, gdr_tb, gdr_s6
         .quad   gdr_mhz, gdr_s7, gdr_wait, gdr_s8, gdr_e, gdr_s9, gdr_sum
-        .quad   gdr_s10, 0, 0, 0
+        .quad   gdr_s10, gdr_iq, gdr_s11, 0, 0, 0
 gdr_s0: .asciz "[asm-llm] gpu    : "
 gdr_s1: .asciz " of "
 gdr_s2: .asciz " pairs of the experts of "
@@ -2706,13 +2787,16 @@ gdr_s6: .asciz " us a block of 8, "
 gdr_s7: .asciz " MHz), waited for "
 gdr_s8: .asciz " ms; "
 gdr_s9: .asciz " pairs before their layer's last pass, the sums of "
-gdr_s10: .asciz " tokens"
+gdr_s10: .asciz " tokens, "
+gdr_s11: .asciz " pairs with gate/up in IQ4_XS"
 gdn_gu: .asciz "dq4_gu"
 gdn_sw4: .asciz "swq8_dq4"
 gdn_sw5: .asciz "swq8_dq5"
 gdn_dn4: .asciz "dq4_dn"
 gdn_dn5: .asciz "dq5_dn"
 gdn_xq: .asciz "xq8_dq4"
+gdn_gui: .asciz "diq_gu"
+gdn_xqi: .asciz "xq8_diq"
 gdn_sum: .asciz "ysum"
 gds_mdim: .asciz "meta dim"
 gds_mused: .asciz "meta used"
@@ -2729,6 +2813,7 @@ gds_mout: .asciz "meta out"
 gds_slots: .asciz "slots"
 gds_q4k: .asciz "q4k"
 gds_q5k: .asciz "q5k"
+gds_iq4: .asciz "iq4"
 gds_spd0: .asciz "spd_word0"
 gds_preload: .asciz "preload_mask"
 gdm_nl: .asciz "\n"
@@ -2746,6 +2831,10 @@ gdm_model:
 gdm_kern:
         .ascii "[asm-llm] gpu    : --gpu-direct needs dq4_gu, swq8_dq5 and "
         .asciz "dq5_dn (or dq4 for both) in "
+gdm_iq: .asciz "[asm-llm] gpu    : no diq_gu and xq8_diq in "
+gdm_iq1:
+        .ascii ": the experts of the layers with gate/up in "
+        .asciz "IQ4_XS are not for the GPU\n"
 gdm_gpu:
         .asciz "[asm-llm] gpu    : --gpu-direct is off with --gpu\n"
 gdm_chk:
@@ -2803,7 +2892,7 @@ gd_swgs: .skip  8                       // workgroups a token
 gd_src: .skip   8                       // u32 for each row of buf_my: 1 + the row of
 gd_srcn: .skip  8                       // gd_y that has its values, 0: none; bytes
 gd_my0: .skip   8                       // buf_my's first row
-gd_types: .skip 16                      // != 0: the kernels for down in Q4_K,
+gd_types: .skip 24                      // != 0: the kernels for down in Q4_K,
                                         // in Q5_K
 gd_pairs: .skip 16                      // the layer's pairs, the threads' us
 gd_im:  .skip   64                      // the import: layer (-1: done), matrix,
@@ -2820,7 +2909,7 @@ gd_ahead: .skip 8                       // and in the layer (gd_layer, gd_own)
 gd_cnt: .skip   8 * GDC_N
 gd_size: .skip  8 * GDB_N + 16          // of a batch's buffers, of buf_mq8, gd_y
 gd_rows: .skip  8                       // rows of gd_y
-gd_kern: .skip  8 * (GDK_N + 1)
+gd_kern: .skip  8 * GDK_N
 gd_gsz: .skip   64 + 8                  // u16 by size
 gd_sz:  .skip   4 * (GD_B + 2)
 gd_rank: .skip  GD_B

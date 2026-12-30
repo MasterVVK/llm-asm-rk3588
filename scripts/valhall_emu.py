@@ -81,13 +81,20 @@ def fma32(a, b, c):
         return np.where(flip, np.where(d > 0, up, dn), r64).astype(np.float32)
 
 
-def fma16(a, b, c):
-    """a * b + c rounded once to float16 (round to nearest even), elementwise; the
-    inputs are float16 values. The product has 22 bits; where the float64 sum is not
-    exact, one of the two is below 2^-30 of the other and cannot decide a float16 tie."""
+def fma16(a, b, c, how='none'):
+    """a * b + c rounded once to float16 (to nearest even; how 'round_up': up), elementwise;
+    the inputs are float16 values. The product has 22 bits; where the float64 sum is not
+    exact, one of the two is below 2^-30 of the other and cannot decide a float16 tie (nor,
+    rounded up, may it be lost: such a sum is refused)."""
     a, b, c = (np.asarray(x, dtype=np.float16).astype(np.float64) for x in (a, b, c))
     with np.errstate(all='ignore'):
-        return (a * b + c).astype(np.float16)
+        s = a * b + c
+        r = s.astype(np.float16)
+        if how == 'round_up':
+            if ((s - c != a * b) & np.isfinite(s)).any():
+                raise EmuError('FMA.v2f16.rtp: a sum that float64 does not hold')
+            r = np.where(r.astype(np.float64) < s, np.nextafter(r, np.float16(np.inf)), r)
+        return r
 
 
 class Memory:
@@ -524,8 +531,10 @@ class Emulator:
         self._dest(w, op, r, mask)
 
     def op_MKVEC(self, w, op, mask, var):
-        if var != 'v2i16':
-            raise EmuError(f'pc {op.pc}: MKVEC.{var} not emulated')
+        if var == 'v2i8':
+            a, b = (self.src32(w, op, f'src{i}', mask) >> np.uint32(8 * int(op.e(f'lane{i}')[1])) & np.uint32(0xFF)
+                    for i in range(2))
+            return self._dest(w, op, a | (b << np.uint32(8)) | (self.src32(w, op, 'src2', mask) << np.uint32(16)), mask)
         a, b = (self.src32(w, op, f'src{i}', mask) >> np.uint32(16 * int(op.e(f'lane{i}')[1])) & np.uint32(0xFFFF)
                 for i in range(2))
         self._dest(w, op, a | (b << np.uint32(16)), mask)
@@ -581,9 +590,9 @@ class Emulator:
 
     def op_FMA(self, w, op, mask, var):
         if var == 'v2f16':
-            if op.e('round') != 'none' or op.e('clamp') != 'none':
-                raise EmuError(f'pc {op.pc}: rounding/clamp on FMA.v2f16 not emulated')
-            r = fma16(*(self._hsrc(w, op, i, mask) for i in range(3))).view(np.uint16).astype(np.uint32)
+            if op.e('round') not in ('none', 'round_up') or op.e('clamp') != 'none':
+                raise EmuError(f'pc {op.pc}: clamp, or rounding but up, on FMA.v2f16 not emulated')
+            r = fma16(*(self._hsrc(w, op, i, mask) for i in range(3)), op.e('round')).view(np.uint16).astype(np.uint32)
             return self._dest(w, op, r[:, 0] | (r[:, 1] << np.uint32(16)), mask)
         a, b, c = (self._fsrc(w, op, i, mask) for i in range(3))
         self._fresult(w, op, fma32(a, b, c), mask)
@@ -609,6 +618,16 @@ class Emulator:
     def op_U8_TO_F32(self, w, op, mask, var):
         v = self.src32(w, op, 'src0', mask) >> np.uint32(8 * int(op.e('lane0')[1])) & np.uint32(0xFF)
         self._dest(w, op, v.astype(np.float32).view(np.uint32), mask)
+
+    def op_S8_TO_F32(self, w, op, mask, var):
+        v = self.src32(w, op, 'src0', mask) >> np.uint32(8 * int(op.e('lane0')[1])) & np.uint32(0xFF)
+        self._dest(w, op, v.astype(np.uint8).view(np.int8).astype(np.float32).view(np.uint32), mask)
+
+    def op_V2U8_TO_V2F16(self, w, op, mask, var):
+        v, how = self.src32(w, op, 'src0', mask), op.e('swz0')
+        h = [(v >> np.uint32(8 * int(how[k])) & np.uint32(0xFF)).astype(np.float16).view(np.uint16).astype(np.uint32)
+             for k in (1, 2)]
+        self._dest(w, op, h[0] | (h[1] << np.uint32(16)), mask)
 
     def _f32_to_int(self, w, op, mask, signed):
         v = self.src32(w, op, 'src0', mask)

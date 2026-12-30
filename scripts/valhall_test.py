@@ -80,6 +80,8 @@ MUX.i32.neg r1, r2, r3, r4
 MKVEC.v2i16 r2, 0x0.h0, r55.h1
 MKVEC.v2i16 r57, 0x0.h0, r48.h0
 MKVEC.v2i16 r1, r0.h1, u3.w0.h0
+MKVEC.v2i8 r48, r20.b0, r20.b2, r52
+MKVEC.v2i8 r49, r21.b1, r22.b3, 0x0
 IDPADD.v4s8 r10, r2, r3, r10
 IDPADD.v4u8 r10, r2, r3, r10
 IDPADD.v4s8.saturate r10, r2, r3, 0x0
@@ -92,6 +94,8 @@ FMA.v2f16 r20, r21, r22, r20
 FMA.v2f16 r20, r21, r22.h00, r20
 FMA.v2f16 r20, r21, u3.w1.h11, r20
 FMA.v2f16.rtz r20, r21.neg.h10, r22.abs.h11, r23.h10
+FMA.v2f16.rtp r20, r20, r16, u4.w1
+FMA.v2f16 r20, r16, u7.w0.h00, u7.w0.h11
 FMA.v2f16.clamp_0_1 r20, r21.h00, r22, 0x0.neg
 FADD.f32 r20, r20, r21
 FADD.f32 r20, r20, r21.h0
@@ -102,6 +106,10 @@ S32_TO_F32.rtz r21, r10
 U32_TO_F32 r21, r10
 U8_TO_F32 r21, r10.b0
 U8_TO_F32 r21, r10.b3
+S8_TO_F32 r52, r58.b0
+S8_TO_F32 r52, r58.b2
+V2U8_TO_V2F16 r16, r52.b01
+V2U8_TO_V2F16 r16, r52.b23
 F32_TO_S32.rtz r21, r10
 F32_TO_U32 r21, r10.abs
 V2F32_TO_V2F16 r23, r20, r21
@@ -451,9 +459,11 @@ def test_shaders(r):
                                         f'{", extreme" if extreme else ""}{", u5 = u6 = 0" if u56 else ""}): '
                                         'kernel vs the reference of the CPU kernel')
             continue
-        if name.startswith('dq'):
+        if name.startswith(('dq', 'diq')):
             import valhall_dq as vdq
             for M, K, slots, seed, extreme, modes in DQ_CASES:
+                if defines['TYPE'] == 'iq4':  # blocks of 8 slots only
+                    modes = '2'
                 K = K or defines['K']
                 fails = vdq.check(defines['TYPE'], M, K, slots, seed, extreme, defines.get('OUT') == 'scatter', modes,
                                   verbose=False, touch=defines.get('TOUCH', 1))
@@ -525,7 +535,7 @@ def test_shaders(r):
             import valhall_xq8 as vx
             for K, slots, tokens, seed in vx.TEST_CASES:
                 K = K or defines['K']
-                r.check(vx.check(K, slots, tokens, seed, verbose=False) == 0,
+                r.check(vx.check(K, slots, tokens, seed, verbose=False, kind=defines.get('ROWS', 'q4k')) == 0,
                         f'{name} (K {K}, {slots} slots of {tokens} tokens, seed {seed}): kernel vs split_rows')
             continue
         if name.startswith('probe_kmix44'):

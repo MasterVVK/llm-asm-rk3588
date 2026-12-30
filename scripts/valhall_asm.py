@@ -208,7 +208,7 @@ SPECIAL_COMPUTE = {'warp_id', 'thread_local_pointer', 'workgroup_local_pointer',
 # Operand kinds: ('sw', counts) staging written, ('sr', counts) staging read,
 # ('d32',) / ('d64',) destination, ('s32', field, srcmods) / ('s64', field, srcmods)
 # source, ('imm', field, kind) immediate. srcmods: dict source modifier class ->
-# Arm field (widen, widenf, swz16, lane8, lane16, lanes, lanes0, not, neg, abs, combine).
+# Arm field (widen, widenf, swz16, swz8, lane8, lane16, lanes, lanes0, not, neg, abs, combine).
 
 WIDEN_INT = ('none', 'h0', 'h1', 'b0', 'b1', 'b2', 'b3')
 SWZ8 = ('b0123', 'b3210', 'b0101', 'b2323', 'b0000', 'b1111', 'b2222', 'b3333',
@@ -272,6 +272,9 @@ FORMS = {
     # (src0's half) | (src1's half) << 16; with src0 = 0x0.h0 it widens a BF16 half to its f32
     'MKVEC.v2i16': dict(arm=('MKVEC', 'v2i16'), ops=[('d32',), ('s32', 'src0', {'lane16': 'lane0'}),
                                                      ('s32', 'src1', {'lane16': 'lane1'})], mods={}),
+    # src0's byte | (src1's byte) << 8 | (src2's low half) << 16
+    'MKVEC.v2i8': dict(arm=('MKVEC', 'v2i8'), ops=[('d32',), ('s32', 'src0', {'lane8': 'lane0'}), ('s32', 'src1', {'lane8': 'lane1'}),
+                                                   ('s32', 'src2', {})], mods={}),
     'IDPADD.v4s8': dict(arm=('IDPADD', 'v4s8'), ops=[('d32',), ('s32', 'src0', {}), ('s32', 'src1', {}), ('s32', 'src2', {})],
                         mods={'saturate': ('saturate', 'sat')}),
     'IDPADD.v4u8': dict(arm=('IDPADD', 'v4u8'), ops=[('d32',), ('s32', 'src0', {}), ('s32', 'src1', {}), ('s32', 'src2', {})],
@@ -292,6 +295,9 @@ FORMS = {
     'S32_TO_F32': dict(arm=('S32_TO_F32', ''), ops=[('d32',), ('s32', 'src0', {})], mods=_round_mods()),
     'U32_TO_F32': dict(arm=('U32_TO_F32', ''), ops=[('d32',), ('s32', 'src0', {})], mods=_round_mods()),
     'U8_TO_F32': dict(arm=('U8_TO_F32', ''), ops=[('d32',), ('s32', 'src0', {'lane8': 'lane0'})], mods={}),
+    'S8_TO_F32': dict(arm=('S8_TO_F32', ''), ops=[('d32',), ('s32', 'src0', {'lane8': 'lane0'})], mods={}),
+    # .bXY: byte X for the low half, byte Y for the high one
+    'V2U8_TO_V2F16': dict(arm=('V2U8_TO_V2F16', ''), ops=[('d32',), ('s32', 'src0', {'swz8': 'swz0'})], mods={}),
     'F32_TO_S32': dict(arm=('F32_TO_S32', ''), ops=[('d32',), ('s32', 'src0', {'neg': 'neg0', 'abs': 'abs0'})], mods=_round_mods()),
     'F32_TO_U32': dict(arm=('F32_TO_U32', ''), ops=[('d32',), ('s32', 'src0', {'neg': 'neg0', 'abs': 'abs0'})], mods=_round_mods()),
     'V2F32_TO_V2F16': dict(arm=('V2F32_TO_V2F16', ''), ops=[('d32',), ('s32', 'src0', {'neg': 'neg0', 'abs': 'abs0'}),
@@ -717,6 +723,8 @@ def encode_src(ins, src, size, field, smods, where):
             v[smods['widenf']] = m
         elif 'swz16' in smods and m in ('h00', 'h10', 'h01', 'h11'):
             v[smods['swz16']] = m
+        elif 'swz8' in smods and len(m) == 3 and m[0] == 'b' and set(m[1:]) <= set('0123'):
+            v[smods['swz8']] = m
         elif 'widen' in smods and m in WIDEN_INT:
             v[smods['widen']] = m
         elif 'widen64' in smods and m in WIDEN_INT + ('w0', 'w1'):
@@ -932,7 +940,7 @@ def src_text(ins, s, size, field):
         if cls in ('neg', 'abs', 'not'):
             if val == cls:
                 t += '.' + cls
-        elif cls in ('lane8', 'lane16'):        # Mesa prints these lanes always (implied enums)
+        elif cls in ('lane8', 'lane16', 'swz8'):  # Mesa prints these lanes always (implied enums)
             t += '.' + (val or f.default)
         elif cls in ('widen', 'widen64', 'widenf', 'swz16', 'lanes0', 'combine'):
             if val not in (None, 'none', 'b0123', 'h01'):
