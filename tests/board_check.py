@@ -60,7 +60,7 @@ class Root:
     def kbase(self, version="g25p0-00eac0 (UK version 1.31)"):
         self.put("/dev/mali0")
         self.put("/sys/module/bifrost_kbase/version", version + "\n")
-        self.put("/sys/class/misc/mali0/device/gpuinfo", "Mali-G610 4 cores r0p0 0xA867\n")
+        self.put("/sys/class/misc/mali0/device/gpuinfo", "Mali-G610 4 cores r0p0 0x0A080607\n")
         self.put("/lib/firmware/mali_csffw.bin", "x")
         return self
 
@@ -111,6 +111,22 @@ class BoardCheck(unittest.TestCase):
         self.assertEqual(r.opened, ["/dev/dri/renderD129"])     # the GPU node and renderD128 were not opened
         self.assertNotIn("options:", text)
         self.assertNotIn("kernel:", text)
+
+    def test_architecture(self):
+        r = Root().base().kbase().rknpu()
+        for info, expected in (("Mali-G610 4 cores r0p0 0xA867", 0), ("Mali-G610 4 cores r0p0 0x0A070607", 1),
+                               ("Mali-G610 0 cores r0p0 0x0A080607", 1), ("Mali-G610", 1), ("", 1)):
+            r.put("/sys/class/misc/mali0/device/gpuinfo", info)
+            self.assertEqual(r.check()[0], expected, info)
+
+    def test_kbase_version_and_firmware(self):
+        r = Root().base().kbase().rknpu()
+        path = "/lib/firmware/g25p0-00eac0.mali_csffw.bin"
+        r.put(path)
+        self.assertEqual(json.loads(r.check(True)[1])["gpu"]["firmware"], path)
+        for ver in ("g25p0 (UK version 1.31bad)", "g25p0 (UK version 2.0)"):
+            r.put("/sys/module/bifrost_kbase/version", ver)
+            self.assertEqual(r.check()[0], 1, ver)
 
     def test_json(self):
         status, text = Root().base().kbase().rknpu().check(as_json=True)
@@ -168,7 +184,7 @@ class BoardCheck(unittest.TestCase):
         r.denied = {"/dev/dma_heap/system"}
         status, text = r.check()
         self.assertEqual(status, 0, text)
-        self.assertIn("starts more slowly", line(text, "npu"))
+        self.assertIn("may start more slowly", line(text, "npu"))
 
     def test_8_gb(self):
         status, text = Root().base(mem_gb=8).kbase().rknpu().check()
@@ -191,6 +207,25 @@ class BoardCheck(unittest.TestCase):
         status, text = r.check()
         self.assertEqual(status, 2, text)
         self.assertIn("asimddp", line(text, "processor"))
+
+    def test_partial_information(self):
+        r = Root().base().kbase().rknpu()
+        r.put("/proc/meminfo", "MemTotal: 1024000 kB")
+        for i in range(3):
+            r.put("/sys/class/thermal/thermal_zone%d/temp" % i, "0")
+        r.put("/sys/class/thermal/thermal_zone16/temp", "40000")
+        status, text = r.check()
+        self.assertEqual(status, 0)
+        self.assertIn("skips", line(text, "memory"))
+        self.assertIn("--rest", line(text, "options"))
+        self.assertNotIn("--cool", line(text, "options"))
+        r.put("/proc/cpuinfo", cpuinfo().replace("cpuid", "", 1))
+        self.assertEqual(r.check()[0], 2)
+
+    def test_unknown_accel(self):
+        r = Root().base()
+        r.put("/dev/accel/accel0")
+        self.assertNotIn("rocket", line(r.check()[1], "npu"))
 
     def test_16k_pages_and_no_sensors(self):
         r = Root().base().kbase().rknpu()
