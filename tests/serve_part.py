@@ -85,7 +85,7 @@ def request(k, heat, key, text, steps=(), speed=60, doc=None, flags=0, full=Fals
         reads += 1
         return t
 
-    def run(data, limit, flags=0, draw=b"", client=None, go=None, path=None, yields=False, most=0):
+    def run(data, limit, flags=0, draw=b"", client=None, go=None, path=None, yields=False, most=0, rested=0):
         i = len(sent)
         sent.append((most, heat(i, reads)))
         ways.append(flags >> 25 & 1)

@@ -216,7 +216,7 @@ def a_board(heat, off=OFF):
     e.seen = []                         # each part: when it began, the most tokens, the limits and the mark
     e.steps, e.read_s, e.words, e.on_part = (), 10, 200, lambda k: None
 
-    def run(data, limit, flags=0, draw=b"", client=None, go=None, path=None, yields=False, most=0):
+    def run(data, limit, flags=0, draw=b"", client=None, go=None, path=None, yields=False, most=0, rested=0):
         k = len(e.seen)
         e.seen.append((round(T.now, 1), most, "low" if limits() == LOWERED else "full" if limits() == FULL else limits(), os.path.exists(MARK)))
         e.on_part(k)
