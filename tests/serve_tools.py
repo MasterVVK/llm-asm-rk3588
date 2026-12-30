@@ -147,7 +147,7 @@ def main():
             check("a call alone", [m["content"], len(m["tool_calls"])], [None, 1])
             open(d + "/answer", "w").write("Plain <tool")
             check("no call", json.loads(ask(tools=TOOLS)[1])["choices"][0]["message"], {"role": "assistant", "content": "Plain <tool"})
-            for bad in (dict(reasoning_effort="much"), dict(reasoning_effort=["low"]), dict(tools=TOOLS, tool_choice="required"), dict(tools=["x"]), dict(tools={"a": 1}), dict(messages=[
+            for bad in (dict(reasoning_effort="much"), dict(reasoning_effort=["low"]), dict(tools=TOOLS, tool_choice="sometimes"), dict(tools=TOOLS, tool_choice={"type": "function", "function": {"name": "no_such_tool"}}), dict(tools=["x"]), dict(tools={"a": 1}), dict(messages=[
                     {"role": "user", "content": "?"}, {"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "[1]"}}]}])):
                 check("refused: " + json.dumps(bad)[-60:], ask(**bad)[0], 400)
             # one connection: wrong requests, each with its answer, and good ones after them

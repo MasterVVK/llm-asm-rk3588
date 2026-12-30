@@ -564,6 +564,7 @@ class Turn:
 
     def __init__(self, engine):
         self.lock, self.has, self.go, self.count = engine.lock, False, Going(), engine.count
+        self.read = 0           # tokens of a long prompt that are read so far (--wait-note says it)
 
     def __enter__(self):
         self.lock.acquire()
@@ -963,6 +964,8 @@ class Engine:
                             theirs = end["prompt_s"] * BESIDE_SHARE
                             self.breath_from += end["prompt_s"]     # (they did not go on while it was read)
                             reached, further = end["prompt_tokens"], end["prompt_tokens"] > reached     # all at once if a part
+                            if turn:
+                                turn.read = reached
                             break                                                       # came no further than the one before it)
                         end.update(prompt_s=read_s, cached_tokens=cached, cooled_s=waited if self.cool_to else None, from_file=from_file, rested_ms=rested,
                                    stood_s=go.stood, hot_s=hot_s if self.clock else None, hot_c=hot_c)
@@ -1687,6 +1690,9 @@ class Handler(BaseHTTPRequestHandler):
     timeout = CLIENT_S              # of the connection: each read and each write
     typed = False                   # a request about a question that is still being typed
     slow = 0.0                      # seconds that a stream has waited for its client to take what was written
+    early = False                   # --wait-note: the stream's headers went out before its first token
+    notes = None                    # and the thread that writes a comment line now and then, with what ends it
+    at = None                       # the request's Turn, once it has it
 
     def log_message(self, fmt, *args):
         if not self.typed:          # (many of them come with every question)
@@ -1694,6 +1700,12 @@ class Handler(BaseHTTPRequestHandler):
                 r"[\x00-\x1f\x7f-\x9f]", lambda c: "\\x%02x" % ord(c[0]), fmt % args)))     # line of its own, nothing for a terminal)
 
     def send_json(self, code, obj):
+        if self.early:              # (--wait-note: the status went out with the stream's headers: an error is an event of it,
+            self.quiet()            # and the stream ends there)
+            self.close_connection = True
+            self.event(obj)
+            self.event_raw(b"data: [DONE]\n\n")
+            return
         body = utf8(tojson(obj))
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
@@ -1705,6 +1717,36 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         except OSError:             # (the client is gone)
             self.close_connection = True
+
+    def end_headers(self):
+        """--cors: the page that asked may read the answer."""
+        origin = self.headers.get("Origin") if getattr(self, "headers", None) else None
+        if origin and self.page(origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+        super().end_headers()
+
+    def page(self, origin):
+        """Whether --cors names this origin."""
+        cors = self.server.cfg.cors
+        return "*" in cors or origin in cors
+
+    def do_OPTIONS(self):
+        """A browser's question before a page's request (--cors; else 501 as before)."""
+        origin = self.headers.get("Origin")
+        if not self.server.cfg.cors:
+            return self.send_error(501, "Unsupported method ('OPTIONS')")
+        with contextlib.suppress(ValueError):
+            self.body()
+        self.send_response(204 if origin and self.page(origin) else 403)
+        if origin and self.page(origin):
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", self.headers.get("Access-Control-Request-Headers", "authorization, content-type"))
+            if self.headers.get("Access-Control-Request-Private-Network"):
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def ends(self):
         """To whoever has no word of an answer yet when the server ends, or has lost its engine."""
@@ -1754,6 +1796,12 @@ class Handler(BaseHTTPRequestHandler):
             if self.authorized():
                 self.send_json(200, {"object": "list", "data": [
                     {"id": cfg.name, "object": "model", "created": cfg.started, "owned_by": "llm-asm"}]})
+        elif self.path.startswith("/v1/models/"):
+            if self.authorized():
+                if self.path[len("/v1/models/"):] == cfg.name:
+                    self.send_json(200, {"id": cfg.name, "object": "model", "created": cfg.started, "owned_by": "llm-asm"})
+                else:
+                    self.error(404, "no such model", ecode="model_not_found")
         elif self.path == "/v1/documents" or self.path.startswith("/v1/documents/"):
             if self.trusted():
                 self.get_documents()
@@ -1852,6 +1900,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.new_document() if self.trusted() else None
         if self.path not in ("/v1/chat/completions", "/v1/completions"):
             return self.refuse(404, "no such endpoint")
+        origin = self.headers.get("Origin")
+        if self.server.cfg.cors and origin and not self.page(origin):
+            return self.refuse(403, "pages of this origin may not ask here (--cors)", "permission_error")
         if not self.authorized():
             return
         try:
@@ -1863,7 +1914,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.typing(req, *args[:2])
         except (ValueError, TypeError, AttributeError, RecursionError) as e:
             return self.error(400, str(e) if isinstance(e, ValueError) else "a field of the wrong type: %s" % e)
-        self.generate(*args)
+        try:
+            self.generate(*args)
+        finally:
+            self.quiet()
 
     def asked(self, req, chat):
         """generate()'s arguments for a request. ValueError (or, for a field of
@@ -1882,9 +1936,14 @@ class Handler(BaseHTTPRequestHandler):
                 if cfg.family != "qwen4" or not isinstance(req["tools"], list):
                     raise ValueError("tools: a list, and a Qwen4 model")
                 choice = req.get("tool_choice") or "auto"
-                if choice not in ("auto", "none"):
-                    raise ValueError("tool_choice: auto or none")
-                tools = req["tools"] if choice == "auto" else None
+                named = choice.get("function", choice).get("name") if isinstance(choice, dict) else None
+                if not isinstance(named, str) and choice not in ("auto", "none", "required"):
+                    raise ValueError("tool_choice: auto, none, required or a function's name")
+                tools = req["tools"] if choice != "none" else None      # (required: as auto, nothing makes the model call)
+                if isinstance(named, str):                              # (and of a named one only that is offered)
+                    tools = [t for t in tools if function_of(t)["name"] == named]
+                    if not tools:
+                        raise ValueError("tool_choice: no tool has this name")
             if cfg.family == "qwen4":
                 effort = req.get("reasoning_effort", kw.get("reasoning_effort")) or ("high" if think else "off")
                 effort = EFFORT_OF.get(effort, effort)
@@ -1935,8 +1994,15 @@ class Handler(BaseHTTPRequestHandler):
         out = Output(stops, THINK_IDS.get(eng.vocab, (-1, -1)), inside)
         said = []                       # the answer's text without its calls
         t0 = time.time()
+        if stream and cfg.wait_note:    # the headers at once: no status of its own for what goes wrong from here on
+            if not self.start_stream(rid, created, kind, False):
+                return
+            self.early, over = True, threading.Event()
+            self.notes = over, threading.Thread(target=self.wait_notes, args=(cfg.wait_note, over, len(text)), daemon=True)
+            self.notes[1].start()
         eng.comes()
         with Turn(eng) as turn:
+            self.at = turn
             with eng.count:
                 eng.waiting -= 1
             if eng.leaving:
@@ -1965,6 +2031,7 @@ class Handler(BaseHTTPRequestHandler):
                             first = time.time()
                             if stream and client:
                                 client = self.start_stream(rid, created, kind, chat)
+                                self.early = False      # (the answer has begun: nothing more is said as an error)
                                 if not client:
                                     eng.stop(turn.go)
                         hit = out.hit
@@ -2038,6 +2105,7 @@ class Handler(BaseHTTPRequestHandler):
         if stream:
             if first is None and not self.start_stream(rid, created, kind, chat):
                 return
+            self.early = False
             if (r or c) and not self.delta(rid, created, kind, chat, r, c):
                 return
             if made and not self.chunk(rid, created, kind, {"tool_calls": [dict(m, index=i) for i, m in enumerate(made)]}, None):
@@ -2067,19 +2135,47 @@ class Handler(BaseHTTPRequestHandler):
         """Whether the client has closed its end of the connection."""
         return has_left(self.connection)
 
+    def wait_notes(self, every, over, chars):
+        """--wait-note: a comment line of the stream every so many seconds until its first token: a client, or a proxy before
+        it, that gives up when nothing comes sees that something does. chars: of the prompt, some three a token."""
+        t0 = time.monotonic()
+        while not over.wait(every):
+            turn = self.at
+            line = ": reading %d of some %d, %d s\n\n" % (turn.read, chars // 3, time.monotonic() - t0) if turn and turn.has else \
+                ": waiting for its turn, %d s\n\n" % (time.monotonic() - t0)
+            try:
+                room = select.poll()
+                room.register(self.connection, select.POLLOUT)
+                if room.poll(0):                # (a client that takes nothing is not waited for here)
+                    self.wfile.write(utf8(line))
+                    self.wfile.flush()
+            except (OSError, ValueError):
+                return
+
+    def quiet(self):
+        """No more of those lines: what follows is the answer's, or the next request's."""
+        if self.notes:
+            self.notes[0].set()
+            self.notes[1].join()
+            self.notes = None
+
     def start_stream(self, rid, created, kind, chat):
         """The stream's headers, and the first chunk of a chat's. This and the
         functions below: False when the client is gone."""
         self.close_connection = True        # (a connection has one stream at most: its slow seconds are that stream's;
         self.slow = 0.0                     # counted from here all the same)
-        try:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
-            self.end_headers()
-        except OSError:
-            return False
+        self.quiet()
+        if not self.early:
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")     # (nginx before it would keep the lines back)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.flush()
+            except OSError:
+                return False
         return not chat or self.chunk(rid, created, kind, {"role": "assistant", "content": ""}, None)
 
     def event_raw(self, b):
@@ -2222,6 +2318,9 @@ def main():
     ap.add_argument("--port", type=int, default=8095)
     ap.add_argument("--api-key", default=os.environ.get("ASM_LLM_API_KEY", ""),
                     help="require 'Authorization: Bearer KEY' (default: $ASM_LLM_API_KEY)")
+    ap.add_argument("--cors", action="append", default=[], metavar="ORIGIN", help="pages of this origin (https://chat.example, "
+                    "or * for any) may talk to the server from a browser: OPTIONS is answered, and Access-Control-Allow-Origin "
+                    "sent; with it a request of any other page is refused (default: no page may read an answer)")
     ap.add_argument("--fixed-draw", action="store_true", help="every answer is drawn as these options say (greedy without "
                     "--temp), whatever settings its request names")
     ap.add_argument("--cool", type=float, default=0, metavar="C", help="a long prompt is read in parts, and before each of them, and "
@@ -2234,6 +2333,10 @@ def main():
     ap.add_argument("--hot-clock-off", default="", metavar="FILE", help="with --hot-clock: as without it while FILE is there")
     ap.add_argument("--restore-clock", action=Restore, help="put back the clocks' limits that a server left lowered, and end "
                     "(systemd: ExecStopPost=)")
+    ap.add_argument("--wait-note", type=float, default=0, metavar="S", help="a stream's status line and headers go out when its "
+                    "request is accepted, and a comment line (\": reading 4096 of some 30000\") every S seconds until its first token, "
+                    "for clients that give up when nothing comes; what goes wrong after that is an event of the stream, "
+                    "data: {\"error\": ...}, with status 200 (default 0: nothing before the first token)")
     ap.add_argument("--docs", default="", metavar="DIR", help="keep documents that chats begin with in this folder "
                     "(POST /v1/documents)")
     ap.add_argument("--docs-most", type=int, default=8192, metavar="MIB", help="with --docs: no more than that in all (default 8192)")
