@@ -2251,6 +2251,9 @@ def main():
         ap.error("--cool: 20 to 110 degrees")
     if cfg.cool_beside and not (cfg.cool and cfg.together > 1 and cfg.cool <= cfg.cool_beside <= 110):
         ap.error("--cool-beside: with --cool and --together, from --cool's to 110 degrees")
+    if cfg.cool and not hottest():
+        sys.stderr.write("serve.py: --cool: no sensor can be read (%s/thermal_zone*/temp): how hot the board is stays unknown, "
+                         "and nothing waits for it to cool down\n" % THERMAL)
     if cfg.hot_clock and not (cfg.cool and cfg.hot_clock > 0 and cfg.cool <= cfg.hot_cool <= 85):
         ap.error("--hot-clock: with --cool, and --hot-cool from its to 85 degrees")
     if cfg.hot_clock_off and not cfg.hot_clock:
