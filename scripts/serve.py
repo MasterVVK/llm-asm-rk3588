@@ -2446,7 +2446,11 @@ def main():
     cfg.name = cfg.name or os.path.splitext(os.path.basename(cfg.model))[0]
     cfg.started = int(time.time())
     with open(cfg.model, "rb") as f:
-        magic, version = struct.unpack("<4sI", f.read(8))
+        head = f.read(208)
+    magic, version = struct.unpack_from("<4sI", head)
+    if magic == b"ASML" and version in (6, 7) and len(head) == 208:     # a vocabulary of another size than Qwen's (a small model of
+        vocab, think = struct.unpack_from("<I", head, 32)[0], struct.unpack_from("<2I", head, 200)      # tests/tiny_model.py): <think> and
+        THINK_IDS.setdefault(vocab, think)                              # </think> are the file's own chat tokens
     cfg.family = "qwen4" if magic == b"ASML" and version == 7 else "qwen3"
     argv = [cfg.engine, "-m", cfg.model, "-c", str(cfg.ctx), "--serve"] + (["--npu"] if cfg.npu else []) + \
         (["--overlay", cfg.overlay] if cfg.overlay else []) + (["--ple", cfg.ple] if cfg.ple else []) + \

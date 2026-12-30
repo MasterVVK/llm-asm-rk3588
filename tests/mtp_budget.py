@@ -5,6 +5,10 @@ Use the four-layer Qwen4 fixture with the same vocabulary as the full model;
 with --head-pq the full model: the codes are made for what its last layer
 gives, and the fixture's tokens by them, with drafts, need not be those of
 the whole head, without.
+
+The size of the vocabulary and the ID of <|im_start|> are those of the file
+after -m (its header: tests/tiny_model.py makes small ones); without a file
+that can be read they are Qwen4's, 248320 and 248045.
 """
 
 import re
@@ -18,9 +22,24 @@ def read(stream, fmt):
     return struct.unpack(fmt, stream.read(struct.calcsize(fmt)))
 
 
+VOCAB, IM_START = 248320, 248045
+
+
+def of_model(command):
+    """The vocabulary's size and <|im_start|> from the header of the .asmbin v7 after -m."""
+    global VOCAB, IM_START
+    try:
+        with open(command[command.index("-m") + 1], "rb") as f:
+            head = f.read(196)
+    except (ValueError, IndexError, OSError):
+        return
+    if len(head) == 196 and head[:4] == b"ASML":
+        VOCAB, IM_START = struct.unpack_from("<I", head, 32)[0], struct.unpack_from("<I", head, 192)[0]
+
+
 def generate(proc, limit, stop=1):
-    # One Qwen4 im_start ID. Bit 16 selects the token-ID input protocol.
-    proc.stdin.write(struct.pack("<4s4I", b"REQ1", 4, limit, 1 << 16, 248045))
+    # One im_start ID. Bit 16 selects the token-ID input protocol.
+    proc.stdin.write(struct.pack("<4s4I", b"REQ1", 4, limit, 1 << 16, IM_START))
     proc.stdin.flush()
     ids = []
     while True:
@@ -30,7 +49,7 @@ def generate(proc, limit, stop=1):
             assert (size, prompt, count) == (stop, 1, len(ids)), (size, prompt, count)
             assert stop == 2 or count == limit, (count, limit)
             return ids
-        assert token < 248320, (token, size)
+        assert token < VOCAB, (token, size)
         ids.append(token)
         assert len(proc.stdout.read(size)) == size
 
@@ -44,7 +63,7 @@ def check(command):
                               stdout=subprocess.PIPE, stderr=log) as proc:
             try:
                 ready = read(proc.stdout, "<8I")
-                assert ready[:2] == (0xFFFFFFFC, 248320), ready
+                assert ready[:2] == (0xFFFFFFFC, VOCAB), ready
                 outputs = [generate(proc, n) for n in limits]
             finally:
                 proc.stdin.close()
@@ -85,5 +104,6 @@ def check_context(command, context=12):
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         sys.exit(__doc__)
+    of_model(sys.argv[1:])
     check(sys.argv[1:])
     check_context(sys.argv[1:])

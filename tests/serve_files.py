@@ -84,7 +84,8 @@ def with_header(b, at, new):
 def main():
     cmd = sys.argv[1:]
     ids = [int(x) for x in open(os.environ["IDS"]).read().replace(",", " ").split()]
-    im_start, first, nl = ids[:3]; im_end = im_start + 1            # (so in all the vocabularies of Qwen)
+    im_start, first, nl = ids[:3]
+    im_end = ids[max(i for i, x in enumerate(ids) if x == im_start) - 2]    # (what ends the question: im_start + 1 in all the vocabularies of Qwen)
     user, assistant = [ids[i + 1] for i, x in enumerate(ids) if x == im_start][-2:]
     r = [x for x in ids if x < min(im_start, 151000) and x not in (first, user, nl, assistant)]
     k = int(os.environ.get("DOC") or 45)
@@ -108,7 +109,8 @@ def main():
     e = a.save(doc, f2)
     check("written once more, after the chats: the same bytes", isinstance(e, dict) and open(f1, "rb").read() == open(f2, "rb").read(), e)
     e = a.save(doc, f2, 1)
-    check("no more than so many MiB", e == ("error", 7, len(doc)), e)
+    if size > 1 << 20: check("no more than so many MiB", e == ("error", 7, len(doc)), e)
+    else: check("a small model's file has room in one MiB", isinstance(e, dict) and e["stop"] == 5, e)
     e = a.save(doc, f2, -(-size // (1 << 20)))
     check("exactly so many are enough", isinstance(e, dict) and e["stop"] == 5, e)
     e = a.ask(doc, 0, SAVE, os.path.join(D, "none", "x"))

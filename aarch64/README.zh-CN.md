@@ -20,6 +20,8 @@
 - 与 x86-64 版本相比，预填充后 logits 的余弦相似度为 0.99971。两个 x86-64 版本彼此之间也相差同样的量级（0.99970）。64 个贪心解码 token 中前 15 个与 x86-64 输出一致，之后出现近似平局：该步有四个候选彼此相差不到 0.23。
 - 分词器使用与 x86-64 版本相同的算法和 Unicode 表（见[分词器](https://github.com/MasterVVK/llm.asm/blob/ports/ivybridge/README.zh-CN.md#分词器)），在 `tests/tokenizer_check.py` 的全部 5,835 段文本上对两个模型都给出与 Hugging Face 分词器相同的 ID，包括 Qwen3 的 NFC。在开发板上运行这些检查时，`--norepack --nohugepages -t 1 -c 16` 可跳过权重复制。
 
+**在任何机器上运行测试。** `sh tests/run_all.sh --quick` 构建引擎，并在 `qemu-aarch64` 下用 `tests/tiny_model.py` 生成的随机权重小模型运行它的测试：不需要开发板，也不需要模型文件，只需要带 NumPy 的 `python3`、AArch64 的 binutils 和模拟器（24 个测试，在一台 x86 服务器上每次并行六个，约 50 分钟）。其中有：分词器与其 Python 参考实现的对比，logits 与 `scripts/ref_q4.py` 的对比，草稿块与 `scripts/ref_q4_mtp.py` 的对比（NumPy，float64，与引擎没有共用代码），输出头的短列表与完整输出头的对比，与其他回答并行时使用完整输出头的回答，快照规则的边界情况，以及服务器的测试。其中不包含 NPU 和 GPU：没有任何测试给引擎传它们的选项。这些测试是针对逐个故意放进引擎的错误编写的，目的是看出哪个错误没有被任何测试发现。`tests/marks_check.py TOKENIZER.json` 在一个词表上检查聊天文本中服务器允许引擎从那里继续的位置：使用 Qwen4 的公开分词器，339,932 个位置和 1800 万个从这些位置继续的文本，token 没有任何差别。
+
 ## 测试结果
 
 开发板：FriendlyElec CM3588 Plus（RK3588：4× Cortex-A76 2.3 GHz + 4× Cortex-A55 1.8 GHz，32 GB LPDDR4X），Debian 12，内核 6.1。模型 Qwen3-0.6B Q8_0，提示词 34 个 token，生成 64 个 token，测 3 次。llama.cpp b12810 在板上本机编译（`-mcpu=cortex-a76.cortex-a55`、dotprod、OpenMP），用 `llama-bench` 测量。用 `taskset` 选择核心：cpu0–3 为 A55，cpu4–7 为 A76。

@@ -7,8 +7,19 @@
                                     print the expected IDs for every text
   classes                           aarch64/unicode_table.s against the classes
                                     of the Hugging Face pre-tokenizer, every code point
+  model ENGINE MODEL [--every N] [--jobs J] [engine options]
+                                    without tokenizer.json: the expected IDs are those of
+                                    tests/tiny_model.py's Tokenizer, which reads the
+                                    tokenizer of MODEL (an .asmbin v6 or v7, a small one of
+                                    tiny_model.py or a real one) and is the same pattern
+                                    and rules written once more. Every Nth text of the
+                                    corpus (default 1: all), J engines at a time. Then the
+                                    way back: the texts of the IDs give the text again
+                                    (after NFC, where the model has it); and for a v7 file
+                                    the prompt of the engine's own chat template
 
-expect and classes need the tokenizers package; run needs only Python. The
+expect and classes need the tokenizers package; run needs only Python, model
+numpy as well. The
 corpus: paragraphs of this repository's text and sources, random strings over
 letters, digits, whitespace, punctuation, combining marks, CJK and emoji, long
 numbers, runs of spaces and tabs, added tokens inside text, and text for the
@@ -97,6 +108,66 @@ def run(engine, model, expected, options):
     return bad == 0
 
 
+def model(engine, path, options):
+    import unicodedata as ud
+    from concurrent.futures import ThreadPoolExecutor
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import tiny_model
+    every, jobs = 1, os.cpu_count() or 1
+    while options[:1] in (['--every'], ['--jobs']):
+        every, jobs = (int(options[1]), jobs) if options[0] == '--every' else (every, int(options[1]))
+        options = options[2:]
+    tok = tiny_model.Tokenizer.from_file(path)
+    with open(path, 'rb') as f:
+        v7 = f.read(8)[4] == 7
+    nfc = not tok.flags & tiny_model.TOKF_NO_NFC
+    # four languages and code first, whatever N is; the special tokens as scripts/serve.py writes them; numbers
+    texts = ['Почему небо голубое? Ответь одним предложением. Ёжик — это не «ёлка»!',
+             "The three things that I like best about the sea are: it's wide, it's old, and it doesn't care.",
+             '今天天气怎么样？请用一句话回答。模型读取提示，然后写出答案。１２３ 한국어 日本語のテキスト',
+             'def f(x):\n    return [i * 2 for i in range(x)]  # twice\n\n\tif (a[i] != 0x1F) { n++; }\r\n',
+             '        ldr     x10, [x9, #CTX_VOCAB_SIZE]\n        b.eq    1f\n',
+             '<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>',
+             '<tool_call>\n<function=f>\n</function>\n</tool_call><|endoftext|><tool_response></tool_response><think',
+             # every digit is a piece of its own, and no piece goes on over a space or a line's end to a letter or
+             # a digit: tiny_model.py's vocabulary has tokens for what a wrong cut would give ("12", "a1", " 1", "e ")
+             '2026-12-30 12:30:07, 3.14159 and 100000 рублей; x86_64, a1 1a, e 1 e\na 00 99'] + corpus()[::every]
+
+    def ids(text, raw=True, more=()):
+        p = subprocess.run([engine, '-m', path] + (['--raw'] if raw else []) + ['--tokenize', '-p', text] + list(more) + options,
+                           capture_output=True, timeout=600)
+        line = p.stdout.decode().strip()
+        return [int(v) for v in line.split(',')] if p.returncode == 0 and line else None
+
+    bad = back = 0
+    with ThreadPoolExecutor(jobs) as pool:
+        got = list(pool.map(ids, texts))
+    for n, (text, g) in enumerate(zip(texts, got)):
+        want = tok.encode(text)
+        if g != want:
+            bad += 1
+            if bad <= 5:
+                print('MISMATCH', repr(text[:80]), '\n  engine  :', g and g[:20], '\n  expected:', want[:20])
+        elif tok.decode(g) != (ud.normalize('NFC', text) if nfc else text):
+            back += 1
+            if back <= 5:
+                print('NOT THE TEXT AGAIN', repr(text[:80]), '\n  ', repr(tok.decode(g)[:80]))
+        if n < 4:
+            print(f'  {text[:40]!r}: {len(text.encode())} bytes, {len(want)} tokens, {"the same" if g == want else "WRONG"} in the engine, '
+                  f'and {"the text again" if g and tok.decode(g) == (ud.normalize("NFC", text) if nfc else text) else "ANOTHER TEXT"}')
+    print(f'{len(texts) - bad} of {len(texts)} texts tokenized as tests/tiny_model.py does, {back} of them do not give their text back')
+    chat = 0
+    for text in texts[:4] if v7 else ():
+        for think in (False, True):
+            g, want = ids(text, False, ['--think'] if think else []), tok.engine_chat(text, think)
+            if g != want:
+                chat += 1
+                print('MISMATCH of the chat prompt', repr(text[:60]), think, '\n  engine  :', g and g[:30], '\n  expected:', want[:30])
+    if v7:
+        print(f'{chat} of 8 chat prompts differ')
+    return not (bad or back or chat)
+
+
 def classes():
     from tokenizers import pre_tokenizers, Regex
     pattern = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
@@ -130,6 +201,8 @@ if __name__ == '__main__':
         expect(sys.argv[2], sys.argv[3])
     elif cmd == 'run' and len(sys.argv) >= 5:
         sys.exit(0 if run(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:]) else 1)
+    elif cmd == 'model' and len(sys.argv) >= 4:
+        sys.exit(0 if model(sys.argv[2], sys.argv[3], sys.argv[4:]) else 1)
     elif cmd == 'classes':
         sys.exit(0 if classes() else 1)
     else:

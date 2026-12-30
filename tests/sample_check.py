@@ -122,6 +122,9 @@ def main():
     argv = shlex.split(a.runner) + [a.engine, "-m", a.model] + a.args
     bad = near = 0
     eng = Engine(argv)
+    with open(a.model, "rb") as f:      # the two tokens that end an answer (an .asmbin's header): one of them drawn is no token
+        head = f.read(56)               # of the answer, which ends there (a small model of tests/tiny_model.py draws them often)
+    ends = struct.unpack_from("<2I", head, 48) if head[:4] == b"ASML" else ()
 
     def check(what, got, want, gap):
         nonlocal bad, near
@@ -143,7 +146,7 @@ def main():
             out, n, why = eng.run(text, 1, **d)
             logits = eng.logits()
             want, gap = choose(logits, n, [], **d)
-            check("token after the prompt, %s" % d, out[0] if out else None, want, gap)
+            check("token after the prompt, %s" % d, out[0] if out else ("the end", why), ("the end", 0) if want in ends else want, gap)
             done += 1
             seen.add(want)
     print("1. %d tokens after a prompt of %d, %d different ones: %d wrong, %d on an edge" % (done, n, len(seen), bad, near))

@@ -71,7 +71,7 @@ rnd = random.Random(5)
 q1 = first; w1 = ref.ask(q1, N, FROM0)
 q2 = q1 + w1[0][:N - 1] + [rnd.choice(first) for _ in range(30)]; w2 = ref.ask(q2, N, FROM0)
 q3 = q2[:-12] + [rnd.choice(first) for _ in range(9)]; w3 = ref.ask(q3, N, FROM0)
-a = len(q1) + N - 1                                                 # the tokens run after the first answer
+a = len(q1) + len(w1[0]) - 1                                        # the tokens run after the first answer (it may end before N)
 for n in (len(q1) // 4, len(q1) // 2, len(q1) - 3): eng.ask(q1[:n], 1, PART)
 check("the first question, read in parts", eng.ask(q1, N), w1, len(q1) - 3)
 if not starts(eng.ask(q2[:a + 4], 1, PART)[1], a): bad += 1; print("WRONG: the second question's first part does not go on from the first answer")
