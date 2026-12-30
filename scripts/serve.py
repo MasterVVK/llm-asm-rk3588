@@ -110,6 +110,7 @@ import contextlib
 import fcntl
 import hashlib
 import hmac
+import io
 import ipaddress
 import json
 import math
@@ -1684,6 +1685,29 @@ class Output:
         return "", s
 
 
+class Arrives(io.RawIOBase):
+    """What a client sends: each read within the connection's timeout, and all of a request, its body too, within that as
+    well. A client that sends a byte now and then would else keep its connection, one of CLIENTS_MOST, as long as it likes."""
+
+    def __init__(self, handler):
+        self.handler = handler
+
+    def readable(self):
+        return True
+
+    def readinto(self, b):
+        h = self.handler
+        left = h.until - time.monotonic()
+        if left <= 0:
+            raise socket.timeout("the request has not come in %d s" % h.timeout)
+        try:
+            h.connection.settimeout(min(h.timeout, left))
+            return h.connection.recv_into(b)
+        finally:
+            with contextlib.suppress(OSError):
+                h.connection.settimeout(h.timeout)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "asm-llm-serve"
@@ -1693,6 +1717,16 @@ class Handler(BaseHTTPRequestHandler):
     early = False                   # --wait-note: the stream's headers went out before its first token
     notes = None                    # and the thread that writes a comment line now and then, with what ends it
     at = None                       # the request's Turn, once it has it
+    until = math.inf                # when all of the request that is being read has to be there (Arrives)
+
+    def setup(self):
+        super().setup()
+        self.rfile.close()          # (its own reader, which knows of no time but each read's)
+        self.rfile = io.BufferedReader(Arrives(self))
+
+    def handle_one_request(self):
+        self.until = time.monotonic() + self.timeout
+        super().handle_one_request()
 
     def log_message(self, fmt, *args):
         if not self.typed:          # (many of them come with every question)
@@ -2230,6 +2264,7 @@ class Listener(ThreadingHTTPServer):
     """The server's socket. A signal that asks for the end is seen between two connections, half a second later at most:
     in the middle of one its thread would be there and its socket gone, or neither."""
     daemon_threads = True
+    request_queue_size = CLIENTS_MOST   # (5 as it comes: connections made together would wait for the kernel to offer them again)
     asked = False
     since = None                    # when it was seen here that the engine is gone
     clients = 0                     # connections that have a thread

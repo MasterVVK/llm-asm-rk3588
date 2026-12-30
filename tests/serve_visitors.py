@@ -569,6 +569,51 @@ def test_clients(serve, module):
     s.close()
 
 
+def test_drip(serve, module):
+    """Requests that come a byte at a time: each of them has the connection's timeout for all of it, its body too."""
+    s = Server(serve, client_s=3)
+    head = [socket.create_connection(("127.0.0.1", s.port)) for _ in range(module.CLIENTS_MOST)]
+    for x in head:
+        x.sendall(b"GET /health HTTP/1.1\r\nX: ")
+    full = s.ask("beside-drip", timeout=10)
+    t0, closed = time.time(), 0
+    while time.time() - t0 < 5:             # a byte every half second: no read of the server waits for long
+        for x in head:
+            with contextlib.suppress(OSError):
+                x.send(b"a")
+        time.sleep(0.5)
+    a = s.ask("after-drip", timeout=10)
+    for x in head:
+        x.settimeout(0.2)
+        try:
+            closed += not x.recv(65536)
+        except socket.timeout:
+            pass
+        except OSError:
+            closed += 1
+        x.close()
+    check("503" in full or "too many" in full, "all connections taken by requests that do not end: the next visitor is told so", full[:120])
+    check(a.startswith(expected(module, "after-drip")) and closed == len(head), "after CLIENT_S they are gone, all %d, and the next visitor has its answer" % closed, a[:120])
+    body = socket.create_connection(("127.0.0.1", s.port))
+    body.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 400\r\n\r\n{")
+    t0, gone = time.time(), None
+    while time.time() - t0 < 8 and gone is None:
+        try:
+            body.send(b" ")
+            body.settimeout(0.5)
+            if not body.recv(65536):
+                gone = time.time() - t0
+        except socket.timeout:
+            pass
+        except OSError:
+            gone = time.time() - t0
+    body.close()
+    check(gone is not None and gone < 6, "a body that comes a byte at a time: its connection is closed after CLIENT_S (%s s)" % (gone and round(gone, 1)))
+    whole = s.ask("whole-drip", timeout=10)
+    check(whole.startswith(expected(module, "whole-drip")), "and a request that comes at once is answered as before", whole[:120])
+    s.close()
+
+
 def slow_reader(s, mark, takes=None):
     """A stream whose reader takes nothing, or takes = (bytes, every so many seconds) -> the socket, and how to end it"""
     x = socket.socket()
