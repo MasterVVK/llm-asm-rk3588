@@ -84,6 +84,15 @@ while others go on, and is read in parts of 256 tokens. One answer alone may kee
 board above that, so for one that waits the answers under way stand still, for three
 seconds at most, then go on for four times as long or more; no answer stands still
 for more than some 15 seconds in all.
+With --hot-clock MHZ a board above --cool need not wait when nobody is being answered: the
+limit of the clocks that may be faster than MHZ (the big cores') is lowered to it for what
+is read, which then begins at up to --hot-cool C degrees (80), and for the first minute of
+the answer. What begins at --cool or below has the full clocks. While the file FILE of
+--hot-clock-off is there the server does as without it. It needs the right to write the
+system's limits, and only one server at a time can have the key. What the limits are it
+reads on a board of at most 75 degrees (a hotter one may have the kernel's own): one that
+begins on a hotter board waits for that. They are put back when the server ends, and after a
+kill by the next one or by `serve.py --restore-clock` (systemd: ExecStopPost=).
 SIGTERM and Ctrl-C end the server when the engine has done the token that it is at, or
 the part of a text (up to 3,072 tokens): a service needs time for its end (systemd:
 TimeoutStopSec=300). The engine itself does not hear them, and ends after that. When
@@ -234,6 +243,8 @@ def lost(engine, why):
     if not engine.leaving and not engine.stuck:
         hw = engine.failed(GONE_S)              # (its memory goes back meanwhile)
         sys.stderr.write("engine gone: %s%s\n" % (why, ", after a failure of the NPU or the GPU" if hw else ""))
+        if engine.clock:
+            engine.clock.close()
         os._exit(EXIT_HW if hw else 1)
 
 
@@ -262,6 +273,12 @@ BREATH_S, BREATH_MOST = 3, 15   # --cool-beside: for one that waits the answers 
 BREATH_SHARE, BREATH_AGAIN = 4, 30      # until they do so again they go on for so many times as long, or for so many
                                         # seconds when it did not help
 READ_S = 22                     # in so many seconds, in passes of 256 tokens, eight of them at most
+CPUFREQ = "/sys/devices/system/cpu/cpufreq"     # the limits of the clocks, a directory for each group of cores
+HOT_MARK = "/run/serve-hot-clock.json"  # --hot-clock: what they were, while they are lowered
+HOT_BACK_S = 60                 # so long after an answer's first word they are that again, or when the answer ends,
+HOT_MOST_S = 180                # and so long after a part's begin in any case, whatever the engine does
+HOT_SURE = 75                   # what they are is read on a board of at most so many degrees: on a hotter one the kernel lowers
+LOOK_S = 60                     # the same files' numbers by itself. So long the server waits for that at its start
 
 
 def hottest():
@@ -274,6 +291,214 @@ def hottest():
                     with open(os.path.join(THERMAL, zone, "temp")) as f:
                         best = max(best, int(f.read()) / 1000)
     return best
+
+
+def first_line(path):
+    with open(path) as f:
+        return f.readline().strip()
+
+
+def put_limits(limits):
+    """Writes the clocks' limits, {file: kHz}. -> whether all of them could be written."""
+    good = True
+    for path, khz in limits.items():
+        try:
+            with open(path, "w") as f:
+                f.write("%d\n" % khz)
+        except OSError as e:
+            good = False
+            sys.stderr.write("the clock's limit %d kHz: %s\n" % (khz, e))
+    return good
+
+
+def throttled():
+    """Whether the kernel holds the cores' clocks down by itself now: the limits that are read then are not the system's."""
+    for name in os.listdir(THERMAL):
+        with contextlib.suppress(OSError, ValueError):
+            if name.startswith("cooling_device") and "cpufreq" in first_line(os.path.join(THERMAL, name, "type")) and \
+                    int(first_line(os.path.join(THERMAL, name, "cur_state"))) > 0:
+                return True
+    return False
+
+
+def hold_clock():
+    """The file beside HOT_MARK, which is locked while a server runs that may lower the clocks. -> None: another one has it."""
+    f = open(HOT_MARK + ".lock", "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
+    except BlockingIOError:
+        f.close()
+
+
+def restore_clock():
+    """What a server with --hot-clock left lowered when it was killed is put back: HOT_MARK says what it was. A mark that
+    cannot be read: the clocks' own maximum. -> what the limits are by that, {file: kHz}; None: they could not be put
+    back, or a server runs that will do it."""
+    if not os.path.exists(HOT_MARK):
+        return {}
+    try:
+        mine = hold_clock()
+    except OSError as e:
+        sys.stderr.write("the clocks' limits that a server left lowered: %s\n" % e)
+        return None
+    if not mine:
+        sys.stderr.write("the clocks' limits are lowered by a server that runs: it puts them back\n")
+        return None
+    with mine:
+        return put_marked()
+
+
+def put_marked():
+    """restore_clock()'s work"""
+    try:
+        with open(HOT_MARK) as f:
+            limits = {os.path.join(CPUFREQ, os.path.basename(name), "scaling_max_freq"): int(khz) for name, khz in json.load(f).items()}
+        if not limits:
+            raise ValueError("it is empty")
+    except (OSError, ValueError, AttributeError, TypeError) as e:
+        sys.stderr.write("%s: %s: the clocks' limits become their maximum\n" % (HOT_MARK, e))
+        limits = {}
+        for name in os.listdir(CPUFREQ):
+            with contextlib.suppress(OSError, ValueError):
+                limits[os.path.join(CPUFREQ, name, "scaling_max_freq")] = int(first_line(os.path.join(CPUFREQ, name, "cpuinfo_max_freq")))
+    if not put_limits(limits):
+        return None
+    sys.stderr.write("the clocks' limits are put back that a server left lowered: %s MHz\n" % ", ".join("%d" % (k // 1000) for k in limits.values()))
+    with contextlib.suppress(OSError):
+        os.unlink(HOT_MARK)
+    return limits
+
+
+class Clock:
+    """--hot-clock: the limit of the fast cores' clocks is lowered for a request that begins on a hot board (Engine.answer),
+    and put back after it. The kernel lowers what the same files say by itself on a hot board (Rockchip's at 85 degrees, and
+    any when it throttles): so what is put back is what they said on a cool one (look), or what restore_clock() has just
+    written (known), never what is read later. HOT_MARK holds that while they are lowered."""
+
+    def __init__(self, mhz, cool, off="", known=None):
+        self.mhz, self.cool, self.off = mhz, cool, off
+        self.lock = threading.Lock()
+        self.timer, self.until = None, 0        # it puts them back; not later than then
+        self.no = 0                     # which lowering this is: whose request has ended puts back no other's
+        self.low = self.broken = self.closed = False    # they are lowered; it did not work, and is not tried again; close()
+        self.full = {}                  # what they were: {file: kHz}; empty: not known yet
+        self.paths = []                 # the files of the clocks that may be faster than MHZ
+        for name in sorted(os.listdir(CPUFREQ)):
+            here = os.path.join(CPUFREQ, name)
+            if name.startswith("policy") and int(first_line(os.path.join(here, "cpuinfo_max_freq"))) > mhz * 1000:
+                if str(mhz * 1000) not in first_line(os.path.join(here, "scaling_available_frequencies")).split():
+                    raise ValueError("%s has no clock of %d MHz" % (name, mhz))
+                self.paths.append(os.path.join(here, "scaling_max_freq"))
+                with open(self.paths[-1], "r+"):        # (the right to write)
+                    pass
+        if not self.paths:
+            raise ValueError("no clock goes above %d MHz" % mhz)
+        self.mine = hold_clock()
+        if not self.mine:
+            raise ValueError("another server has it")
+        t0 = time.monotonic()
+        while not (self.look(known) or self.broken) and time.monotonic() - t0 < LOOK_S:
+            pass                        # (a look takes half a second)
+        if self.broken:
+            raise ValueError("no clock's limit is above %d MHz" % mhz)
+
+    def look(self, known=None):
+        """-> whether the limits are known. They are read twice, half a second apart, on a board that is cool."""
+        def cool():
+            return hottest() <= HOT_SURE and not throttled()
+
+        def read():
+            return {path: int(first_line(path)) for path in self.paths}
+        if self.full or self.broken:
+            return not self.broken
+        now = {path: khz for path, khz in (known or {}).items() if path in self.paths}
+        if len(now) < len(self.paths):
+            sure, now = cool(), read()
+            time.sleep(0.5)
+            if not (sure and now == read() and cool()):
+                return False
+        self.full = {path: khz for path, khz in now.items() if khz > self.mhz * 1000}
+        self.broken = not self.full
+        return not self.broken
+
+    def may(self):
+        return not self.broken and not (self.off and os.path.exists(self.off))
+
+    def lower(self):
+        """-> the number of this lowering, for back(); 0: they are not lowered. Only when it may()."""
+        with self.lock:
+            if self.closed or not self.look() or not self.later(HOT_MOST_S):    # (first what puts them back)
+                return 0
+            self.until = time.monotonic() + HOT_MOST_S
+            if not self.low:
+                try:
+                    with open(os.open(HOT_MARK + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+                        json.dump({os.path.basename(os.path.dirname(path)): khz for path, khz in self.full.items()}, f)
+                    os.replace(HOT_MARK + ".new", HOT_MARK)
+                    self.low = True             # (from here on they may be)
+                except OSError as e:
+                    sys.stderr.write("--hot-clock: %s\n" % e)
+                if not (self.low and put_limits(dict.fromkeys(self.full, self.mhz * 1000)) and self.are_low()):
+                    self.broken = True
+                    self.put_back()
+                    sys.stderr.write("--hot-clock: the clocks cannot be lowered: from now on a hot board waits for --cool\n")
+                    return 0
+            self.no += 1
+            return self.no
+
+    def back(self, no=0, after=0):
+        """They are put back, after so many seconds. no: of which lowering; not when there has been another since (0: any)."""
+        with self.lock:
+            if self.low and no in (0, self.no):
+                after = min(after, self.until - time.monotonic())
+                if after <= 0 or not self.later(after):
+                    self.put_back()
+
+    def close(self):
+        """The server ends: they are put back, and nobody lowers them any more."""
+        with self.lock:
+            self.closed = True
+            self.put_back()
+
+    # what follows: self.lock held
+
+    def are_low(self):
+        for _ in range(20):
+            with contextlib.suppress(OSError, ValueError):
+                if all(int(first_line(path)) <= self.mhz * 1000 for path in self.full):
+                    return True
+            time.sleep(0.01)
+        return False
+
+    def later(self, after):
+        """They are put back so many seconds from now, not when it was said before. -> False: nothing can do that."""
+        def due():
+            with self.lock:
+                if self.timer is t:     # (not when it was called off while it waited for the lock)
+                    self.put_back()
+        t, before = threading.Timer(after, due), self.timer
+        t.daemon = True
+        try:
+            t.start()
+        except RuntimeError as e:       # (no more threads)
+            sys.stderr.write("--hot-clock: %s\n" % e)
+            return False
+        self.timer = t
+        if before:
+            before.cancel()
+        return True
+
+    def put_back(self):
+        if self.timer:
+            self.timer.cancel()
+        self.timer = None
+        if self.low and not put_limits(self.full):
+            self.later(60)              # (once more: they must not stay lowered)
+        elif self.low:
+            self.low = False
+            with contextlib.suppress(OSError):
+                os.unlink(HOT_MARK)
 
 
 class Talk:
@@ -305,6 +530,7 @@ class Going:
 
 class Turn:
     """A request's time with the engine to itself (Engine.lock): to its answer's end, or until that goes on beside others."""
+    low = 0                     # --hot-clock: the last lowering of the clocks for it (Clock.lower)
 
     def __init__(self, engine):
         self.lock, self.has, self.go = engine.lock, False, Going()
@@ -326,6 +552,7 @@ class Turn:
 class Engine:
     """One `asm-llm --serve` process. Requests take turns (self.lock); with --together an answer gives up its turn when
     another request comes, and goes on beside that one's. A thread (reads) hears what the engine says to each."""
+    clock = None                # --hot-clock
 
     def __init__(self, argv, cpus=None, stderr=None):
         def pre():
@@ -511,6 +738,20 @@ class Engine:
         """Whether the board has to cool down before it reads on (--cool; --cool-beside: while other answers go on)."""
         return self.cool_to and hottest() > (self.cool_beside if self.beside and self.cool_beside else self.cool_to)
 
+    def reads_hot(self, late):
+        """--hot-clock: nobody else is answered, and the board is above --cool: with at most --hot-cool degrees, or when the
+        request has waited for long enough (late), it reads on at the lower clocks. -> the number of their lowering
+        (Clock.lower) and the temperature; 0, 0: they are not lowered for it. What begins cool has the full clocks, and so
+        has everything while the file of --hot-clock-off is there."""
+        if not self.clock or self.beside or self.leaving:
+            return 0, 0
+        now = hottest()
+        if now <= self.cool_to or not self.clock.may():
+            self.clock.back()
+            return 0, 0
+        no = self.clock.lower() if now <= self.clock.cool or late else 0
+        return no, now if no else 0
+
     def breathe(self, client=None):
         """One answer alone keeps the board hotter than --cool-beside, and a second without work cools its hottest place by
         ten degrees: so the answers that go on stand still for the request that has the engine's turn, until it may be read.
@@ -600,12 +841,22 @@ class Engine:
         engine has of it (marks) only what follows is sent, after the engine's own tokens. When it begins with a document's
         (--docs), its file is named: the engine uses that when it has less of the text itself. With --cool the board cools
         down first, and again after each part of a long text. ClientLeft: meanwhile. For a part of a question (flags TYPING)
-        nothing is waited for, and nothing is run twice. turn: its Turn, which is over with ("beside",)."""
+        nothing is waited for, and nothing is run twice. turn: its Turn, which is over with ("beside",).
+        With --hot-clock what a part of it has lowered is put back when it is over, in whatever way."""
         turn = turn or Turn(self)
+        try:
+            yield from self.in_parts(text, max_tokens, flags, draw, client, who, chat, turn)
+        finally:
+            if turn.low:
+                self.clock.back(turn.low)
+
+    def in_parts(self, text, max_tokens, flags, draw, client, who, chat, turn):
+        """answer()'s work"""
         doc = self.documents.find(text) if chat and self.documents else None
         typed = flags & TYPING
         waited, rested, read_s, cached, from_file, unfit = 0, 0, 0, None, False, False
         reached, further, full, theirs = 0, True, False, 0
+        hot_s, hot_c = 0, 0                     # --hot-clock: the seconds of reading in the lower clocks, and the most degrees
         while True:
             until = time.monotonic() + theirs   # (after a part of a long text: the others' answers go on)
             with self.count:
@@ -620,15 +871,20 @@ class Engine:
                     if client and has_left(client):
                         raise ClientLeft()
             t0 = time.monotonic()               # (that wait is not one for the board, which may be hot after it)
-            part = self.a_part()
+            part, low = self.a_part(), 0        # low: which lowering of the clocks this part is read in
             while self.cool_to and not typed:
                 if client and has_left(client):
                     raise ClientLeft()
                 part = self.a_part()    # (before the look at the heat: the others may leave meanwhile, and alone it is larger)
-                if self.leaving or not self.hot() or time.monotonic() - t0 >= COOL_S or self.breathe(client):
+                late = time.monotonic() - t0 >= COOL_S
+                low, degrees = self.reads_hot(late)
+                if low or self.leaving or not self.hot() or late or self.breathe(client):
                     break
                 time.sleep(0.2)
             waited += time.monotonic() - t0
+            if low:
+                turn.low, hot_c = low, max(hot_c, degrees)
+            hot = low
             no, marks = self.goes_on(text) if chat else (0, [])
             chars, tokens, _ = marks[-1] if marks else (0, 0, None)
             data = (struct.pack("<II", tokens, no) if marks else b"") + utf8(text[chars:])
@@ -652,6 +908,9 @@ class Engine:
                             full = len(self.beside)
                         if full or go.others:
                             break
+                    if ev[0] == "token" and low:
+                        self.clock.back(low, HOT_BACK_S)        # (the answer goes on in them for a while)
+                        low = 0
                     if ev[0] == "beside":
                         turn.over()
                         continue
@@ -662,13 +921,14 @@ class Engine:
                             doc, unfit = None, True
                         rested += end["rested_ms"]
                         read_s, cached = read_s + end["prompt_s"], end["cached_tokens"] if cached is None else cached
+                        hot_s += end["prompt_s"] if hot else 0
                         if end["stop"] == CUT and not go.asked and not typed:         # (nobody stopped it: there is more to read,
                             theirs = end["prompt_s"] * BESIDE_SHARE
                             self.breath_from += end["prompt_s"]     # (they did not go on while it was read)
                             reached, further = end["prompt_tokens"], end["prompt_tokens"] > reached     # all at once if a part
                             break                                                       # came no further than the one before it)
                         end.update(prompt_s=read_s, cached_tokens=cached, cooled_s=waited if self.cool_to else None, from_file=from_file, rested_ms=rested,
-                                   stood_s=go.stood)
+                                   stood_s=go.stood, hot_s=hot_s if self.clock else None, hot_c=hot_c)
                         if unfit and end["stop"] != CUT:                # (this chat has the document's state now, as a rule)
                             threading.Thread(target=self.documents.renew, args=(text,), daemon=True).start()
                     yield ev
@@ -837,6 +1097,7 @@ class Documents:
     ID = re.compile(r"doc-[0-9a-f]{24}")
     MAGIC = b"ASMTALK1"
     FRONT, FRONT_BYTES = 1024, 3072
+    low = 0                     # --hot-clock: the last lowering of the clocks for the document that is read
 
     def __init__(self, folder, engine, most, spare):
         self.folder, self.engine = os.path.abspath(folder), engine
@@ -924,6 +1185,9 @@ class Documents:
             return self.make(text, key, name, client, read, new, old)
         finally:
             if mine:
+                if self.low:
+                    self.engine.clock.back(self.low)
+                self.low = 0
                 self.turn.release()
             with self.lock:
                 self.making.discard(key)
@@ -990,13 +1254,16 @@ class Documents:
 
     def others_first(self, client):
         """Before a part of a document is read (the engine's lock held): the requests that wait get their answers, and with
-        --cool the board cools down. An engine with one talk (--talks 1) would lose what it has read: then nobody goes first."""
+        --cool the board cools down (or the clocks are lowered: --hot-clock, as in answer()). An engine with one talk (--talks 1)
+        would lose what it has read: then nobody goes first."""
         eng, waited = self.engine, 0
         while True:
             if client and has_left(client):
                 raise NotKept(499, "the client left")
             others = eng.talks > 1 and (eng.waiting or eng.beside) and not eng.leaving
-            if eng.leaving or not others and (waited >= COOL_S or not eng.hot()):
+            low = 0 if others else eng.reads_hot(waited >= COOL_S)[0]
+            self.low = low or self.low
+            if low or eng.leaving or not others and (waited >= COOL_S or not eng.hot()):
                 return
             if eng.talks > 1:
                 eng.lock.release()
@@ -1691,6 +1958,8 @@ class Handler(BaseHTTPRequestHandler):
                    "queued_ms": round((t_start - t0) * 1e3, 2), "npu": bool(end["npu"])}
         if end["cooled_s"] is not None:
             timings["cooled_ms"] = round(end["cooled_s"] * 1e3, 2)
+        if end["hot_s"] is not None:
+            timings["hot_ms"] = round(end["hot_s"] * 1e3, 2)
         if end["stood_s"]:
             timings["stood_ms"] = round(end["stood_s"] * 1e3, 2)
         if end["rested_ms"]:
@@ -1700,6 +1969,8 @@ class Handler(BaseHTTPRequestHandler):
             held += ", %d given up for this one" % end["given_up"]
         if end["rested_ms"] >= 500:
             held = ", %.1f s of rests" % (end["rested_ms"] / 1e3) + held
+        if end["hot_s"]:
+            held = ", %.1f s of its reading at %d MHz from %.0f C" % (end["hot_s"], eng.clock.mhz, end["hot_c"]) + held
         if end["cooled_s"] and end["cooled_s"] >= 0.5:
             held = ", after %.0f s of cooling down" % end["cooled_s"] + held
         if end["stood_s"]:
@@ -1809,6 +2080,16 @@ class Listener(ThreadingHTTPServer):
                 lost(self.engine, self.engine.gone)
 
 
+class Restore(argparse.Action):
+    """--restore-clock"""
+
+    def __init__(self, **k):
+        super().__init__(nargs=0, **k)
+
+    def __call__(self, *_):
+        sys.exit(restore_clock() is None)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--engine", required=True, help="the asm-llm binary")
@@ -1853,6 +2134,12 @@ def main():
                     "before every answer, the system's hottest thermal zone cools down to C degrees Celsius (default: no waiting)")
     ap.add_argument("--cool-beside", type=float, default=0, metavar="C", help="with --cool and --together: to C degrees while other "
                     "answers go on (default: as --cool)")
+    ap.add_argument("--hot-clock", type=int, default=0, metavar="MHZ", help="with --cool: when no other answer goes on a hotter "
+                    "board reads on at once with the big cores' clocks limited to MHZ (default: it waits)")
+    ap.add_argument("--hot-cool", type=float, default=80, metavar="C", help="with --hot-clock: from at most C degrees (default 80)")
+    ap.add_argument("--hot-clock-off", default="", metavar="FILE", help="with --hot-clock: as without it while FILE is there")
+    ap.add_argument("--restore-clock", action=Restore, help="put back the clocks' limits that a server left lowered, and end "
+                    "(systemd: ExecStopPost=)")
     ap.add_argument("--docs", default="", metavar="DIR", help="keep documents that chats begin with in this folder "
                     "(POST /v1/documents)")
     ap.add_argument("--docs-most", type=int, default=8192, metavar="MIB", help="with --docs: no more than that in all (default 8192)")
@@ -1871,6 +2158,10 @@ def main():
         ap.error("--cool: 20 to 110 degrees")
     if cfg.cool_beside and not (cfg.cool and cfg.together > 1 and cfg.cool <= cfg.cool_beside <= 110):
         ap.error("--cool-beside: with --cool and --together, from --cool's to 110 degrees")
+    if cfg.hot_clock and not (cfg.cool and cfg.hot_clock > 0 and cfg.cool <= cfg.hot_cool <= 85):
+        ap.error("--hot-clock: with --cool, and --hot-cool from its to 85 degrees")
+    if cfg.hot_clock_off and not cfg.hot_clock:
+        ap.error("--hot-clock-off: only with --hot-clock")
     try:
         drawing({}, cfg)
     except ValueError as e:
@@ -1889,6 +2180,14 @@ def main():
         (["--mtp-gate", cfg.mtp_gate] if cfg.mtp and cfg.mtp_gate else []) + \
         (["--keep-script", "%g" % cfg.keep_script] if cfg.keep_script > 0 else []) + \
         (["--talks", str(cfg.talks)] if cfg.talks != 1 else []) + cfg.engine_args
+    clock, known = None, restore_clock()        # (also without --hot-clock: a server that had it may have been killed)
+    if cfg.hot_clock:
+        try:
+            if known is None:
+                raise ValueError("what a server left lowered cannot be put back")
+            clock = Clock(cfg.hot_clock, cfg.hot_cool, cfg.hot_clock_off, known)
+        except (OSError, ValueError) as e:
+            sys.exit("serve.py: --hot-clock: %s" % e)
     t0 = time.time()
     cpus = cpu_list(cfg.cpus) if cfg.cpus else None
     try:
@@ -1897,6 +2196,7 @@ def main():
         sys.stderr.write("serve.py: %s\n" % e)
         sys.exit(EXIT_HW if e.engine and e.engine.failed(GONE_S) else 1)
     engine.cool_to, engine.cool_beside, engine.together = cfg.cool, cfg.cool_beside, cfg.together
+    engine.clock = clock
     if cfg.together > 1 and cfg.family != "qwen4":
         engine.p.stdin.close()
         sys.exit("serve.py: --together: only with a model file of .asmbin v7")
@@ -1917,15 +2217,24 @@ def main():
     sys.stderr.write("%s ready in %.1f s: ctx %d%s, npu %d, npu attention %d, %d threads; http://%s:%d/v1\n" % (
         cfg.name, time.time() - t0, engine.ctx, room, engine.npu, engine.npu_attention, engine.threads, cfg.host,
         cfg.port))
+    if clock:
+        sys.stderr.write("hotter than %g C the board reads at %d MHz, from at most %g C (%s)\n" % (cfg.cool, clock.mhz, clock.cool, ", ".join(
+            "%s: else %d" % (os.path.basename(os.path.dirname(path)), khz // 1000) for path, khz in clock.full.items()) or
+            "once it has been at %d C or less: until then nobody knows the clocks' limits" % HOT_SURE))
     httpd = Listener((cfg.host, cfg.port), Handler)
     httpd.engine, httpd.cfg = engine, cfg
 
     def ends(*_):
-        if engine.leaving:
+        nonlocal over
+        if engine.leaving and not over:
+            over = True                     # (once: what follows has to be done)
             raise KeyboardInterrupt
         httpd.asked = True
+    over = False
     signal.signal(signal.SIGTERM, ends)
     signal.signal(signal.SIGINT, ends)
+    if clock and signal.getsignal(signal.SIGHUP) == signal.SIG_DFL:     # (the terminal it was started in is gone)
+        signal.signal(signal.SIGHUP, ends)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -1939,6 +2248,9 @@ def main():
             if t is not threading.main_thread():
                 with contextlib.suppress(RuntimeError):     # (one that another thread is just starting)
                     t.join(max(t0 + 2 - time.monotonic(), 0))
+        over = True
+    if clock:
+        clock.close()
     if engine.failed():                             # (lost() leaves it to this)
         sys.stderr.write("the engine ended after a failure of the NPU or the GPU\n")
         sys.exit(EXIT_HW)
