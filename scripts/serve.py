@@ -143,7 +143,8 @@ FILE = 1 << 20                  # request flag: the text begins with the name of
 SAVE = 1 << 21                  # request flag, with FILE: that is written now, and nothing is run
 ONE_PART = 1 << 22              # request flag: the text begins with a u32 n: of a long prompt n tokens, then the end with CUT
 JOIN = 1 << 23                  # request flag: its answer goes on beside others
-FLAG_BITS = 24                  # the flags' bits that the engine has to know, from bit 0 on
+AS_SHORT = 1 << 25              # request flag: the experts in IQ4_XS are computed as in a run of fewer than 1,121 tokens
+FLAG_BITS = 26                  # the flags' bits that the engine has to know, from bit 0 on
 PART = 200                      # characters of one that are read at a time: a request that comes meanwhile waits for them
 TALK_S = 120                    # so long another client's chat keeps its place in the engine
 # What a text has to go on with after a place in an earlier one, for its tokens up to there to be the same (Talk.marks):
@@ -631,10 +632,15 @@ class Engine:
             no, marks = self.goes_on(text) if chat else (0, [])
             chars, tokens, _ = marks[-1] if marks else (0, 0, None)
             data = (struct.pack("<II", tokens, no) if marks else b"") + utf8(text[chars:])
+            most = part if further else 0
+            # What is read in parts is so AS_SHORT, and so is a chat with a document (its file may not fit). The other way reads a
+            # question of one part 3.5 % sooner, and these 2 %, two parts with words a little further from the exact ones. (Before
+            # the first part: some three letters a token; the engine ends a part only when more than an eighth of it is left.)
+            parts = reached or doc or most and len(text) - chars > 3 * (most + most // 8)
             turn.go = go = Going(Talk(text if chat else "", marks, who))
-            with contextlib.closing(self.run(data, max_tokens, flags | (KEEP | TALK if marks else 0), draw, client,
+            with contextlib.closing(self.run(data, max_tokens, flags | (KEEP | TALK if marks else 0) | (AS_SHORT if parts else 0), draw, client,
                                              go, self.documents.path(doc["id"]) if doc else None,
-                                             yields=bool(typed), most=part if further else 0)) as events:
+                                             yields=bool(typed), most=most)) as events:
                 for ev in events:
                     if ev[:2] == ("error", 4) and marks:                # (the engine has that chat no more)
                         with self.count:
@@ -938,7 +944,7 @@ class Documents:
                             break
                         self.may_read(doc["id"], *end[1:], ran if read else None)
                     self.others_first(client)       # (the file is for a prompt that goes on after the text)
-                    *_, end = eng.run(text + USER if file else text, 1, TYPING, client=client, go=Going(Talk(text)), path=file,
+                    *_, end = eng.run(text + USER if file else text, 1, TYPING | AS_SHORT, client=client, go=Going(Talk(text)), path=file,
                                       yields=eng.talks > 1, most=eng.a_part())
                     if end[0] == "error":
                         raise NotKept(400, ERRORS.get(end[1], "engine error %d" % end[1]))

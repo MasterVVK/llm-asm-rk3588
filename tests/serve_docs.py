@@ -39,7 +39,7 @@ def engine():
             b += c
         return b
     row, snap, piece_s = (1, 1, 0) if "FAKE_SMALL" in os.environ else (ROW, SNAP, PIECE_S)
-    o.write(struct.pack("<8I", READY, 248320, 65536, 0, 0, talks << 16 | 24 << 8 | 4, row, snap)); o.flush()
+    o.write(struct.pack("<8I", READY, 248320, 65536, 0, 0, talks << 16 | 26 << 8 | 4, row, snap)); o.flush()
     zone = os.environ.get("FAKE_ZONE")
     had, no = {}, 0                 # number: [its text, the lengths that it has states after]; the one used last at the end
     while True:
@@ -102,7 +102,7 @@ def engine():
         had[talk] = [text[:ran] + out, states]
         if most and why and "FAKE_STUCK" in os.environ: del had[talk]
         for k in range(len(out) // 2): o.write(struct.pack("<II", 1000 + k, 2) + b" w"); o.flush()
-        log.write(f"{'typed' if flags & PART else 'chat'} {ran} {kept} {did} {'cut' if why else 'whole'} {heat} {warm:.1f}\n")
+        log.write(f"{'typed' if flags & PART else 'chat'} {ran} {kept} {did} {'cut' if why else 'whole'} {heat} {warm:.1f} {flags >> 25 & 1}\n")
         o.write(struct.pack("<IIIIQQ6I", END, why or 1, ran, 0 if why else len(out) // 2, 10**6 * (ran - kept), 10**6, did << 1 | talk << 8, kept,
                             len(had), sum(len(t) for t, _ in had.values()), sum(len(s) for _, s in had.values()), 0)); o.flush()
 
@@ -329,11 +329,13 @@ def main():
     t = r["timings"]
     check(t["cooled_ms"] > 100 * len(x) and t["cache_n"] == 0 and t["prompt_n"] == size and abs(t["prompt_ms"] - size) < 1, "what the answer says of it", t)
     check({l[6] for l in x} == {"0.0"}, "--fixed-draw: the request's settings are left alone", x)
+    check({l[7] for l in x} == {"1"}, "every part by the experts' way of short runs", x)
     k = len(s.lines()); th = threading.Thread(target=lambda: got.update(doc=s.ask("POST", at, {"text": "Второй. " + big}), doc_at=time.time())); th.start(); time.sleep(0.6)
     r = s.chat(user("Срочный вопрос")); chat_at = time.time(); th.join(); x = [l.split() for l in s.lines()[k:]]
     check(got["doc"][0] == 200 and got["doc"][1]["tokens"] > len(("Второй. " + big).encode()) and got["doc_at"] > chat_at and r[1] == " w w w", "a document too, and a chat goes first", (got, r, x))
     check(all(int(l[5]) <= 66 for l in x if l[0] != "save") and sum(l[0] == "typed" for l in x) > 5, "it waits before each part as well", x)
-    r = s.chat(system("Второй. " + big), user("Что там?")); check(r[0] == got["doc"][1]["tokens"], "a chat with it", r)
+    check({(l[0], l[7]) for l in x if l[0] != "save"} == {("typed", "1"), ("chat", "0")}, "the document's parts by that way, the question not", x)
+    r = s.chat(system("Второй. " + big), user("Что там?")); check(r[0] == got["doc"][1]["tokens"] and s.lines()[-1].split()[7] == "1", "a chat with it", (r, s.lines()[-1]))
     k = len(s.lines()); heated(zone, 200); x = [s.ask("POST", "/v1/chat/completions", {"messages": [system("Третий. " + big), user("Сколько строк")], "typing": True})[1] for _ in range(3)]
     check(x == [{"object": "chat.typing", "read": 0, "busy": True}] * 3 and len(s.lines()) == k, "a hot board: a question that is typed is not read", (x, s.lines()[k:]))
     soon(lambda: int(open(zone).read()) <= 66000); x = s.ask("POST", "/v1/chat/completions", {"messages": [system("Третий. " + big), user("Сколько строк")], "typing": True})[1]; l = s.lines()[k:]

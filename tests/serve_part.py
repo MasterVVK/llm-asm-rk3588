@@ -45,10 +45,13 @@ class Fading(dict):
         return super().values()
 
 
-def request(k, heat, key, text, steps=()):
+ways = []           # of each part: whether the experts are computed as in a short run (AS_SHORT)
+
+
+def request(k, heat, key, text, steps=(), speed=60, doc=None, flags=0):
     e = object.__new__(serve.Engine)
     e.count, e.pen, e.lock = threading.Condition(), threading.Lock(), threading.Lock()
-    e.documents, e.leaving, e.together, e.speed, e.breath_from = None, False, 4, 60, 0
+    e.documents, e.leaving, e.together, e.speed, e.breath_from = doc, False, 4, speed, 0
     e.cool_to, e.cool_beside, e.cool_short = 66, 76, key
     e.beside, e.known = Fading(k), {}
     e.write = lambda data: None
@@ -69,6 +72,7 @@ def request(k, heat, key, text, steps=()):
     def run(data, limit, flags=0, draw=b"", client=None, go=None, path=None, yields=False, most=0):
         i = len(sent)
         sent.append((most, heat(i, reads)))
+        ways.append(flags >> 25 & 1)
         if i < len(steps) and steps[i] != "cut":
             go.others = len(e.beside)
             e.beside.clear()
@@ -78,7 +82,8 @@ def request(k, heat, key, text, steps=()):
                           prompt_s=0.1, cached_tokens=0, file=0, rested_ms=0)
 
     serve.hottest, e.run = hottest, run
-    list(e.answer(text, 5))
+    ways.clear()
+    list(e.answer(text, 5, flags))
     return sent
 
 
@@ -112,6 +117,21 @@ for key in keys:
         # The other answer ends before the retry. A mark rejected by the engine no longer shortens the text.
         check(f"retry after error {error}, cool-short={key}", request(100, heat, key, long, (error,)),
               [(256, 70), (1280, 60)])
+
+# What is read in parts is so as in short runs, and what follows a document: a question of one part is not. (A part after the
+# server's start has 1,280 tokens, later up to 2,048: a text of 1,500 is a question then.)
+if hasattr(serve, "AS_SHORT"):
+    class Doc:
+        find = staticmethod(lambda text: {"id": "doc-1", "chars": 9})
+        path = staticmethod(lambda no: "doc-1.state")
+
+    for speed, part in (60, 1280), (170, 2048):
+        most = 3 * (part + part // 8)
+        for chars, steps, doc, flags, want in ((100, (), None, 0, [0]), (most, (), None, 0, [0]), (most + 1, ("cut",), None, 0, [1, 1]), (3 * part, ("cut",), None, 0, [0, 1]),
+                                               (4 * most, ("cut",) * 4, None, 0, [1] * 5), (100, (), Doc, 0, [1]), (most, (4,), None, 0, [0, 0]), (most + 1, (4,), None, 0, [0, 1]),
+                                               (200, (), None, serve.TYPING, [0])):
+            got = request(0, lambda i, r: 60, 0, "x" * chars, steps, speed, doc, flags)
+            check(f"as in short runs: parts of {part}, {chars} characters, {steps}, document {bool(doc)}", (list(ways), got[0][0]), (want, part))
 
 if bad:
     for what, why in bad.items():
