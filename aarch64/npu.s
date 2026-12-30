@@ -1043,18 +1043,11 @@ npu_init:
         b.ls    14f
         str     xzr, [x9]
         sub     x1, x1, x10
-14:     ADR_L   x9, npu_mtp             // the MTP block's too, else its entries
-        ldr     x10, [x9]               // of a prompt stay on the threads
-        add     x1, x1, x10             // (mtp_prefill)
-        cmp     x1, x0
-        b.ls    15f
-        str     xzr, [x9]
-        sub     x1, x1, x10
-15:     ADR_L   x9, npu_nx              // and the experts' (npux.s), or that
+14:     ADR_L   x9, npu_nx              // and the experts' (npux.s), or that
         ldr     x10, [x9]               // without places for weights converted
         add     x1, x1, x10             // ahead, or none
         cmp     x1, x0
-        b.ls    13f
+        b.ls    15f
         sub     x1, x1, x10
         bl      nx_fewer
         add     x1, x1, x10
@@ -1062,6 +1055,12 @@ npu_init:
         csel    x10, x10, xzr, ls
         ADR_L   x9, npu_nx
         str     x10, [x9]
+15:     ADR_L   x9, npu_mtp             // the MTP block's out of what is left,
+        ldr     x10, [x9]               // else its entries of a prompt stay on
+        add     x1, x1, x10             // the threads (mtp_prefill)
+        cmp     x1, x0
+        b.ls    13f
+        str     xzr, [x9]
 13:     bl      sys_clock_ns
         mov     x27, x0
         mov     x9, #NPU_DOM_MIB        // layers per domain: the driver's
@@ -1135,9 +1134,9 @@ npu_init:
         bl      npu_dom_open
         cbnz    x0, .Lni_buf
         cbnz    x24, 31f                // PLE's block, in domain 0 beside the
-        bl      npu_ple_alloc           // buffers of a pass, the MTP block's
-        bl      npu_mtp_alloc           // and the experts'
-        bl      npu_nx_alloc
+        bl      npu_ple_alloc           // buffers of a pass, the experts' and
+        bl      npu_nx_alloc            // the MTP block's (last: the drafts' alone)
+        bl      npu_mtp_alloc
 31:     cmp     x24, #0                 // the domain's layers, by the threads
         csel    x23, x22, x26, eq
         cmp     x25, x23
