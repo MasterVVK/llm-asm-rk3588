@@ -1056,7 +1056,11 @@ _start:
         ldr     x0, [x25, #CTX_IS_HYB]  // it, and its tokens (srv_snapshot)
         cbz     x0, 58f
         bl      srv_snapshot
-58:     ADR_L   x9, smp_from            // the answer begins here: for the
+58:     ADR_L   x9, g_npu_on            // whether the NPU read the prompt, for the
+        ldr     x10, [x9]               // answer's last frame: the MTP block's
+        ADR_L   x9, srv_npu             // entries and drafts put g_npu_on out
+        str     x10, [x9]
+        ADR_L   x9, smp_from            // the answer begins here: for the
         ldr     x10, [x25, #CTX_BUF_PROMPT] // penalties (sample.s), of whose
         stp     x23, x10, [x9]          // tokens there is none yet, and for
         mov     x0, x23                 // --keep-script
@@ -2297,7 +2301,7 @@ _start:
         str     x23, [x9]
         ADR_L   x9, srv_cut
         str     xzr, [x9]
-        ADR_L   x9, g_npu_on
+        ADR_L   x9, srv_npu
         str     xzr, [x9]
         b       .Lsrv_done
 .Lsrv_ids:                              // token IDs (u32 each): code 1 when none,
@@ -2396,7 +2400,7 @@ _start:
         ldp     x1, x2, [x24, #O_T2]    // O_T2, O_T3
         sub     x1, x2, x1
         stp     x0, x1, [x9, #16]
-        ADR_L   x10, g_npu_on
+        ADR_L   x10, srv_npu
         ldr     x10, [x10]
         ADR_L   x11, tf_did             // what became of the file and the talk's
         ldr     x11, [x11]              // number beside it
@@ -3668,7 +3672,7 @@ srv_emit:
 // uint64 srv_join(uint64 generated x6, uint64 pos x7) -> x0: jn_join for the
 // request in work, x23-x28 as in main
 srv_join:
-        ADR_L   x9, g_npu_on
+        ADR_L   x9, srv_npu
         ldr     x5, [x9]
         ADR_L   x9, tf_did
         ldr     x9, [x9]
@@ -4185,6 +4189,7 @@ lk_src:   .skip 8                       // its own; the passes with its drafts,
 lk_np:    .skip 8                       // the drafts and those taken
 lk_nd:    .skip 8
 lk_na:    .skip 8
+srv_npu:  .skip 8                       // 1: the NPU read the prompt of the request
 srv_save: .skip 32                      // --serve: O_BATCH, O_MERGE, O_CAP, g_npu_on
 srv_hdr:  .skip 16                      // a request's header
 srv_gpu0: .skip 24                      // gx_share, gx_check, gx_noat given at start
