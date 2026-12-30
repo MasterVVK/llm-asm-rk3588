@@ -35,6 +35,7 @@ import importlib.util
 import multiprocessing
 import os
 import struct
+import sys
 import time
 
 import numpy as np
@@ -45,6 +46,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 def load(name):
     spec = importlib.util.spec_from_file_location(name, os.path.join(HERE, name + ".py"))
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod             # (the workers are given its functions by this name)
     spec.loader.exec_module(mod)
     return mod
 
