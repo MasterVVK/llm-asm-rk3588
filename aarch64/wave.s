@@ -36,6 +36,7 @@
         .global wv_take, wv_took, wv_fail, wv_help, wv_ready
         .global wv_span_rows, wv_sumx, wv_base
         .global wv_opt, wv_np, wv_cur, wv_hopt, wv_auto, wv_from, wv_most, wv_choose
+        .global wv_rested
 
         .equ WV_B,      32                      // pairs of a group (moe.s: MO_B)
         .equ WV_K,      64                      // the experts' order: by pairs / 8
@@ -187,6 +188,23 @@ wv_choose:
         ADR_L   x9, wv_opt
         str     x12, [x9]                       // (wv_hopt stays)
 9:      ret
+
+// void wv_rested(uint64 ticks x0): the main thread stood still for so long
+// (rest.s: --soc-rest): the pass that needs a part's lists comes that much
+// later, and that is no time that they took (WV_SPAN). Leaf, x9 to x12.
+wv_rested:
+        ADR_L   x9, wv_np
+        ldr     x9, [x9]
+        ADR_L   x10, wv_parts
+        mov     x12, #WP_SZ
+1:      cbz     x9, 2f
+        ldr     x11, [x10, #WP_T0]
+        add     x11, x11, x0
+        str     x11, [x10, #WP_T0]
+        add     x10, x10, x12
+        sub     x9, x9, #1
+        b       1b
+2:      ret
 
 // void wv_begin(uint64 start x0, uint64 end x1, uint64 cut x2, const uint64
 // *sizes x3): a prompt's passes over the tokens start .. end - 1 begin: those

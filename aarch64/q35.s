@@ -1310,6 +1310,9 @@ q35_prefill:
         ldr     x0, [x19, #CTX_N_LAYERS]
         cmp     x24, x0
         b.hs    .Lqp_done
+        ldr     x0, [sp, #QF_START]     // --soc-rest: is the board too hot for it?
+        sub     x0, x20, x0
+        bl      soc_look
         mov     x0, x24                 // what the GPU does while its passes run
         ldr     x1, [sp, #QF_START]
         mov     x2, x20

@@ -159,6 +159,7 @@ serve_joint_fixed|IDS=$W/ids_cyr RUNS=8 TOKENS=12 DRAW=2|$PY/serve_joint.py $E -
 serve_talks_one|IDS=$W/ids2 RUNS=14|$PY/serve_talks.py $EZ $M2 -c 263 -- $EZ $M2 -c 263 --talks 1
 talks_sys||$PY/talks_sys.py $EZ $M2 -c 1024
 talks_cut||$PY/talks_cut.py $EZ -m $W/m2.asmbin -t $TH -c 512
+soc_rest||$PY/soc_rest.py $E -m $W/e.asmbin -t $TH --kv f16 --mtp $W/e.asmbin.mtp --mtp-spec -c 1024 --talks 4
 joint_busy||$PY/joint_busy.py $EZ -m $W/h.asmbin -t $TH --kv f16 --mtp $W/h.asmbin.mtp --mtp-spec -c 1024 --talks 4
 joint_seen||$PY/joint_seen.py $E $M4 -c 1024 --talks 4
 ref_check||$PY/ref_check.py $E $W/m2.asmbin -t 1 -c 1024 && $PY/ref_check.py $E $W/m2.asmbin -t 2 -c 1024 --kv f16
@@ -183,6 +184,7 @@ serve_tools||$PY/serve_tools.py
 serve_part||$PY/serve_part.py
 serve_docs||$PY/serve_docs.py
 serve_check||$PY/serve_check.py
+serve_rests||$PY/serve_rests.py
 EOF
 else
 cat > "$W/list" <<EOF
@@ -194,6 +196,7 @@ serve_joint_fixed|IDS=$W/ids_cyr DRAW=2|$PY/serve_joint.py $E -m $W/h.asmbin -t 
 serve_talks_one|IDS=$W/ids2 RUNS=40|$PY/serve_talks.py $EZ $M2 -c 263 -- $EZ $M2 -c 263 --talks 1
 talks_sys||$PY/talks_sys.py $EZ $M2 -c 1024
 talks_cut||$PY/talks_cut.py $EZ -m $W/m2.asmbin -t $TH -c 512
+soc_rest||$PY/soc_rest.py $E -m $W/e.asmbin -t $TH --kv f16 --mtp $W/e.asmbin.mtp --mtp-spec -c 1024 --talks 4
 joint_busy||$PY/joint_busy.py $EZ -m $W/h.asmbin -t $TH --kv f16 --mtp $W/h.asmbin.mtp --mtp-spec -c 1024 --talks 4
 joint_seen||$PY/joint_seen.py $E $M4 -c 1024 --talks 4
 serve_cut|IDS=$W/ids|$PY/serve_cut.py $E $M4 -c 10400
@@ -218,6 +221,7 @@ head_check||$PY/head_check.py $E $W/h.asmbin $W/h.apq3 -t 2 -c 1024
 joint_whole||$PY/joint_whole.py $E -m $W/m2.asmbin --mtp $W/m2.asmbin.mtp --mtp-spec --mtp-draft 3 --head-pq $W/m2.apq3 -t $TH -c 1024 --talks 4
 ple||sh $ROOT/tests/run_all.sh --ple $E $W/p.asmbin $TH
 serve_check||$PY/serve_check.py
+serve_rests||$PY/serve_rests.py
 serve_docs||$PY/serve_docs.py
 serve_stops||$PY/serve_stops.py
 serve_tools||$PY/serve_tools.py

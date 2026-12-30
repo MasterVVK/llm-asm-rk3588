@@ -69,7 +69,8 @@
         .equ SRV_ONE,   22                      // that of a prompt read in parts of so many
                                                 // tokens, one a request
         .equ SRV_JOIN,  23                      // that of an answer beside others (joint.s)
-        .equ SRV_FLAGS, 28                      // the bits of the flags that are in use
+        .equ SRV_RESTS, 28                      // that of the ms that it may rest (rest.s)
+        .equ SRV_FLAGS, 29                      // the bits of the flags that are in use
         .equ SRV_OUT,   4096                    // a token frame: ID, length, bytes
         .equ ROWS_KEPT, 512                     // rows_back: these tokens' rows stay
 
@@ -241,6 +242,8 @@ _start:
         FLAG    flg_gpuple, .Lopt_gpuple
         FLAG    flg_hold, .Lopt_hold
         FLAG    flg_rest, .Lopt_rest
+        FLAG    flg_socm, .Lopt_socm
+        FLAG    flg_soc, .Lopt_soc
         FLAG    flg_serve, .Lopt_serve
         FLAG    flg_ple, .Lopt_ple
         FLAG    flg_ovl, .Lopt_ovl
@@ -330,6 +333,38 @@ _start:
         b       .Lnext
 1:      ERR     msg_err_rest
 2:      ERR     msg_err_restc
+.Lopt_soc: NEXT_ARG x0                  // rest.s: a prompt rests by this file's
+        ADR_L   x1, soc_path            // number, at more than so many degrees,
+        str     x0, [x1]
+        NEXT_DEC
+        bl      soc_deg
+        cbz     x0, 2f
+        ADR_L   x1, soc_hi
+        str     x0, [x1]
+        NEXT_DEC                        // until so many at most
+        bl      soc_deg
+        cbz     x0, 2f
+        bl      soc_init
+        cbz     x0, .Lnext
+        cmp     x0, #1
+        b.eq    2f
+        ERR     msg_err_socf
+2:      ERR     msg_err_soc
+.Lopt_socm: NEXT_INT                    // one such rest so many seconds at most,
+        sub     x1, x0, #1
+        cmp     x1, #3599
+        b.hi    2f
+        ADR_L   x1, soc_one_s
+        str     x0, [x1]
+        NEXT_INT                        // those of a request
+        sub     x1, x0, #1
+        cmp     x1, #3599
+        b.hi    2f
+        ADR_L   x1, soc_all_s
+        str     x0, [x1]
+        bl      soc_most
+        b       .Lnext
+2:      ERR     msg_err_socm
 .Lopt_side: NEXT_INT
         str     x0, [x24, #O_SIDE]
         b       .Lnext
@@ -1927,6 +1962,11 @@ _start:
         //            (q35.s: pf_layer); the logits are the same
         //            bit 27: the MTP block's entries of the prompt on the
         //            threads after it, not in its passes on the NPU (mtpn.s)
+        //            bit 28: the text begins with a u32 (after what bits 20
+        //            and 22 put there, before that of bits 13 and 19): with
+        //            --soc-rest the prompt rests for so many ms at most, and
+        //            not for more than --soc-rest-most says: of a text that
+        //            is sent in parts the sender counts the rests
         //   ready    0xfffffffc (0xfffffffd: frames without what the talks
         //            hold), vocabulary, KV length, NPU, the prompt's
         //            attention on the NPU, threads (bits 0-7), SRV_FLAGS, the
@@ -2064,6 +2104,7 @@ _start:
         cmp     x0, #15
         b.ne    .Lsrv_exit
         bl      rest_start
+        bl      soc_start
         ADR_L   x9, srv_beside
         str     xzr, [x9]
         ADR_L   x9, srv_hdr
@@ -2711,7 +2752,13 @@ srv_front:
         csel    w10, w10, w11, lo
         ADR_L   x9, srv_most
         str     x10, [x9]
-4:      mov     x0, #0
+4:      tbz     w20, #SRV_RESTS, 5f
+        cmp     x19, #4
+        b.lo    8f
+        ldr     w0, [x22], #4
+        sub     x19, x19, #4
+        bl      soc_ms
+5:      mov     x0, #0
         tbz     w20, #13, 9f
         ADR_L   x0, tk_here
         cmp     x19, #4
@@ -3967,6 +4014,8 @@ flg_gpudnh: .asciz "--gpu-dnh"
 flg_gpuple: .asciz "--gpu-ple"
 flg_hold: .asciz "--hold"
 flg_rest: .asciz "--rest"
+flg_soc: .asciz "--soc-rest"
+flg_socm: .asciz "--soc-rest-most"
 flg_serve: .asciz "--serve"
 flg_ple: .asciz "--ple"
 flg_ovl: .asciz "--overlay"
@@ -4004,6 +4053,9 @@ msg_smp1: .asciz "[asm-llm] tokens : temperature "
 msg_err_num: .asciz "error: not a number: "
 msg_err_rest: .asciz "error: --rest: no sensor can be read (/sys/class/thermal/thermal_zone*/temp)\n"
 msg_err_restc: .asciz "error: --rest: 30 to 110 degrees Celsius\n"
+msg_err_soc: .asciz "error: --soc-rest: a file and two numbers of degrees Celsius from 30 to 110, the second below the first\n"
+msg_err_socf: .asciz "error: --soc-rest: the file gives no number\n"
+msg_err_socm: .asciz "error: --soc-rest-most: two numbers of seconds from 1 to 3600\n"
 msg_nl0:  .asciz "\n"
 msg_smp2: .asciz ", top-k "
 msg_smp3: .asciz ", top-p "
@@ -4086,6 +4138,12 @@ msg_usage:
         .ascii "  --rest <C>           Rest for some ms between two layers whenever the board's hottest sensor shows more than C\n"
         .ascii "                       degrees Celsius (30 to 110), until it is a little lower: a long prompt or answer then slows\n"
         .ascii "                       down instead of heating the board on; what is computed stays the same (default: no rests)\n"
+        .ascii "  --soc-rest <file> <hi> <lo>  Qwen4: before a layer of a prompt, when <file> (1/1000 degrees Celsius, such as\n"
+        .ascii "                       /sys/class/thermal/thermal_zone0/temp) shows more than <hi> degrees, stand still until it\n"
+        .ascii "                       shows <lo> at most; not beside answers under way. A file that gives no number counts as hot.\n"
+        .ascii "                       What is computed stays the same (default: no such rests)\n"
+        .ascii "  --soc-rest-most <s> <all>  One such rest <s> seconds at most, those of a prompt (with --serve: of a request) <all>\n"
+        .ascii "                       together, after which it is read without them (default 20 and 60)\n"
         .ascii "  --side <n>           With --npu and experts: threads beside those of -t that convert weights for the NPU and help\n"
         .ascii "                       with the experts of long prompts (default: one on each A55 of the taskset mask that -t and\n"
         .ascii "                       --gpu leave; 0: none)\n"

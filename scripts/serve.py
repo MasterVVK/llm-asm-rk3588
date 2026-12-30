@@ -93,6 +93,13 @@ system's limits, and only one server at a time can have the key. What the limits
 reads on a board of at most 75 degrees (a hotter one may have the kernel's own): one that
 begins on a hotter board waits for that. They are put back when the server ends, and after a
 kill by the next one or by `serve.py --restore-clock` (systemd: ExecStopPost=).
+With --soc-rest FILE HI LO the engine itself looks at one sensor while it reads a text,
+before each layer: at more than HI degrees it stands still until FILE shows LO at most,
+which keeps a board that reads one long text after another below a limit. One such rest
+lasts 20 seconds at most, those of one question's or document's text, in however many parts
+it is read, 60 together (--soc-rest-most S ALL); then it is read on as without the option.
+Nothing rests while other answers go on. The answer's "timings" say the ms ("rested_ms"),
+and so does the line that the server writes about it.
 SIGTERM and Ctrl-C end the server when the engine has done the token that it is at, or
 the part of a text (up to 3,072 tokens): a service needs time for its end (systemd:
 TimeoutStopSec=300). The engine itself does not hear them, and ends after that. When
@@ -158,6 +165,7 @@ SAVE = 1 << 21                  # request flag, with FILE: that is written now, 
 ONE_PART = 1 << 22              # request flag: the text begins with a u32 n: of a long prompt n tokens, then the end with CUT
 JOIN = 1 << 23                  # request flag: its answer goes on beside others
 AS_SHORT = 1 << 25              # request flag: the experts in IQ4_XS are computed as in a run of fewer than 1,121 tokens
+RESTS = 1 << 28                 # request flag: the text begins with a u32: the ms that it may rest (asm-llm --soc-rest)
 FLAG_BITS = 26                  # the flags' bits that the engine has to know, from bit 0 on
 PART = 200                      # characters of one that are read at a time: a request that comes meanwhile waits for them
 TALK_S = 120                    # so long another client's chat keeps its place in the engine
@@ -589,6 +597,8 @@ class Engine:
     """One `asm-llm --serve` process. Requests take turns (self.lock); with --together an answer gives up its turn when
     another request comes, and goes on beside that one's. A thread (reads) hears what the engine says to each."""
     clock = None                # --hot-clock
+    rests = None                # --soc-rest: the ms that the engine may rest while it reads one text (--soc-rest-most), in
+                                # however many parts: each part is sent with what is left of them
 
     def __init__(self, argv, cpus=None, stderr=None):
         def pre():
@@ -643,7 +653,7 @@ class Engine:
             raise e
         return b
 
-    def run(self, text, max_tokens, flags=0, draw=b"", client=None, go=None, path=None, yields=False, most=0):
+    def run(self, text, max_tokens, flags=0, draw=b"", client=None, go=None, path=None, yields=False, most=0, rested=0):
         """Yields ("token", id, bytes) and then ("end", stats) or
         ("error", code, prompt_tokens); before that maybe ("beside",): from
         there on the answer goes on beside others, and the next request may
@@ -655,10 +665,13 @@ class Engine:
         go: the request, with what is known of the text's talk (marks: the places
         that it goes on from); path: a file that it may begin with; yields: any
         request that waits its turn stops this one; most: of a long prompt so many
-        tokens are run, then it ends with CUT (0: all of it). Closed before its
-        end, it stops the engine and hears the rest of the answer."""
+        tokens are run, then it ends with CUT (0: all of it); rested: the ms that
+        the engine rested in the parts of this text before (--soc-rest). Closed
+        before its end, it stops the engine and hears the rest of the answer."""
         go = go or Going()
         data = text if isinstance(text, bytes) else utf8(text)
+        if self.rests is not None:
+            data, flags = struct.pack("<I", max(self.rests - rested, 0)) + data, flags | RESTS
         if most:
             data, flags = struct.pack("<I", most) + data, flags | ONE_PART
         if path:
@@ -940,7 +953,7 @@ class Engine:
             go.turn = turn
             with contextlib.closing(self.run(data, max_tokens, flags | (KEEP | TALK if marks else 0) | (AS_SHORT if parts else 0), draw, client,
                                              go, self.documents.path(doc["id"]) if doc else None,
-                                             yields=bool(typed), most=most)) as events:
+                                             yields=bool(typed), most=most, rested=rested)) as events:
                 for ev in events:
                     if ev[:2] == ("error", 4) and marks:                # (the engine has that chat no more)
                         with self.count:
@@ -1240,7 +1253,7 @@ class Documents:
 
     def make(self, text, key, name, client, read, new, old):
         """keep()'s work; key: the text's length and hash; old: what is known of the file that there is, or None"""
-        eng, t0, ran = self.engine, time.monotonic(), 0
+        eng, t0, ran, rested = self.engine, time.monotonic(), 0, 0
         doc = {"id": old["id"] if old else "doc-" + uuid.uuid4().hex[:24], "name": name or (old["name"] if old else ""),
                "created": int(time.time()), "chars": key[0], "sha256": key[1]}
         part, file = self.path(doc["id"], ".part"), self.path(old["id"]) if old and read else None
@@ -1255,9 +1268,10 @@ class Documents:
                         self.may_read(doc["id"], *end[1:], ran if read else None)
                     self.others_first(client)       # (the file is for a prompt that goes on after the text)
                     *_, end = eng.run(text + USER if file else text, 1, TYPING | AS_SHORT, client=client, go=Going(Talk(text)), path=file,
-                                      yields=eng.talks > 1, most=eng.a_part())
+                                      yields=eng.talks > 1, most=eng.a_part(), rested=rested)
                     if end[0] == "error":
                         raise NotKept(400, ERRORS.get(end[1], "engine error %d" % end[1]))
+                    rested += end[1]["rested_ms"]
                     if file and end[1]["file"] in FIT and doc["name"] == old["name"]:
                         os.unlink(part)
                         return old
@@ -1279,8 +1293,9 @@ class Documents:
             raise
         with contextlib.suppress(OSError):          # (it is there, for as long as the power is)
             os.fsync(self.mine)
-        sys.stderr.write("%s kept: %d tokens, %d MiB, in %.1f s\n" % (doc["id"], doc["tokens"], self.size(doc["id"]) >> 20,
-                                                                   time.monotonic() - t0))
+        sys.stderr.write("%s kept: %d tokens, %d MiB, in %.1f s%s\n" % (doc["id"], doc["tokens"], self.size(doc["id"]) >> 20,
+                                                                     time.monotonic() - t0,
+                                                                     ", %.1f s of rests" % (rested / 1e3) if rested >= 500 else ""))
         return doc
 
     def may_read(self, no, error, tokens, ran):
@@ -2406,6 +2421,11 @@ def main():
                     "board reads on at once with the big cores' clocks limited to MHZ (default: it waits)")
     ap.add_argument("--hot-cool", type=float, default=80, metavar="C", help="with --hot-clock: from at most C degrees (default 80)")
     ap.add_argument("--hot-clock-off", default="", metavar="FILE", help="with --hot-clock: as without it while FILE is there")
+    ap.add_argument("--soc-rest", nargs=3, default=None, metavar=("FILE", "HI", "LO"), help="a text is not read on while FILE (a "
+                    "sensor in 1/1000 degrees, such as the SoC's) shows more than HI degrees, until it shows LO at most "
+                    "(asm-llm --soc-rest; default: no such rests)")
+    ap.add_argument("--soc-rest-most", nargs=2, type=int, default=[20, 60], metavar=("S", "ALL"), help="with --soc-rest: one such "
+                    "rest S seconds at most, those of one text, in however many parts it is read, ALL together (default 20 60)")
     ap.add_argument("--restore-clock", action=Restore, help="put back the clocks' limits that a server left lowered, and end "
                     "(systemd: ExecStopPost=)")
     ap.add_argument("--wait-note", type=float, default=0, metavar="S", help="a stream's status line and headers go out when its "
@@ -2439,6 +2459,15 @@ def main():
         ap.error("--hot-clock: with --cool, and --hot-cool from its to 85 degrees")
     if cfg.hot_clock_off and not cfg.hot_clock:
         ap.error("--hot-clock-off: only with --hot-clock")
+    if cfg.soc_rest:
+        try:
+            hi, lo = float(cfg.soc_rest[1]), float(cfg.soc_rest[2])
+        except ValueError:
+            hi = lo = 0
+        if not 30 <= lo < hi <= 110:
+            ap.error("--soc-rest: a file and two numbers of degrees from 30 to 110, the second below the first")
+    if not all(1 <= x <= 3600 for x in cfg.soc_rest_most):
+        ap.error("--soc-rest-most: two numbers of seconds from 1 to 3600")
     try:
         drawing({}, cfg)
     except ValueError as e:
@@ -2460,6 +2489,7 @@ def main():
         (["--mtp-draft", str(cfg.mtp_draft)] if cfg.mtp and cfg.mtp_draft else []) + \
         (["--mtp-gate", cfg.mtp_gate] if cfg.mtp and cfg.mtp_gate else []) + \
         (["--keep-script", "%g" % cfg.keep_script] if cfg.keep_script > 0 else []) + \
+        (["--soc-rest"] + cfg.soc_rest + ["--soc-rest-most"] + [str(x) for x in cfg.soc_rest_most] if cfg.soc_rest else []) + \
         (["--talks", str(cfg.talks)] if cfg.talks != 1 else []) + cfg.engine_args
     clock, known = None, restore_clock()        # (also without --hot-clock: a server that had it may have been killed)
     if cfg.hot_clock:
@@ -2478,6 +2508,7 @@ def main():
         sys.exit(EXIT_HW if e.engine and e.engine.failed(GONE_S) else 1)
     engine.cool_to, engine.cool_beside, engine.together = cfg.cool, cfg.cool_beside, cfg.together
     engine.clock = clock
+    engine.rests = cfg.soc_rest_most[1] * 1000 if cfg.soc_rest else None
     if cfg.together > 1 and cfg.family != "qwen4":
         engine.p.stdin.close()
         sys.exit("serve.py: --together: only with a model file of .asmbin v7")
