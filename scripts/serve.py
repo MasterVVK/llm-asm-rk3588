@@ -1373,6 +1373,21 @@ def has_left(client):
         return True
 
 
+JSON_DEPTH = 128        # arrays and objects inside each other in a request's body and in a call's arguments, the outermost too
+
+
+def check_depth(value, left=JSON_DEPTH):
+    """ValueError when arrays and objects lie deeper inside each other than JSON_DEPTH. What Python's own json reads and
+    writes depends on its version (3.14 takes thousands of levels where older ones raise RecursionError), and what the
+    server takes should not."""
+    if isinstance(value, (dict, list)):
+        if not left:
+            raise ValueError("JSON nested too deep")
+        for child in value.values() if isinstance(value, dict) else value:
+            if isinstance(child, (dict, list)):     # (no call for what is no container: a body may have a million numbers)
+                check_depth(child, left - 1)
+
+
 def tojson(x):
     return json.dumps(x, ensure_ascii=False)
 
@@ -1446,6 +1461,7 @@ def calls_q4(calls):
         if isinstance(args, str):
             with contextlib.suppress(ValueError):   # (what is no JSON stays a string)
                 args = json.loads(args) if args.strip() else {}
+            check_depth(args)
         if args is None:
             args = {}
         if not isinstance(args, dict):
@@ -1540,7 +1556,7 @@ def value_of(text, schema):
     try:
         value = json.loads(text.lower() if kinds & {"boolean"} and text.lower() in ("true", "false") else text,
                            parse_constant=finite, parse_float=finite)
-        tojson([[value]])           # (not too deep to be written again)
+        check_depth(value)
         return value
     except (ValueError, RecursionError):
         return text
@@ -1936,6 +1952,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("a body of at most %d bytes is required here" % most)
         try:
             req = json.loads(req or b"{}")
+            check_depth(req)
         except (ValueError, RecursionError):
             raise ValueError("the body is not JSON, or nested too deep")
         if not isinstance(req, dict):

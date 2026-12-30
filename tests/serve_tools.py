@@ -84,8 +84,11 @@ def main():
             if check.bad:
                 break
     # a parameter by its schema: what is no JSON of its type stays the text
+    limit = "[" * serve.JSON_DEPTH + "]" * serve.JSON_DEPTH
+    beyond = "[" + limit + "]"
     deep = "[" * 5000 + "]" * 5000
-    for types, given, want in (({"type": "number"}, "1.5", 1.5), ({"type": "number"}, "NaN", "NaN"), ({"type": "number"}, "-Infinity", "-Infinity"),
+    for types, given, want in (({"type": "array"}, limit, json.loads(limit)), ({"type": "array"}, beyond, beyond),
+                               ({"type": "number"}, "1.5", 1.5), ({"type": "number"}, "NaN", "NaN"), ({"type": "number"}, "-Infinity", "-Infinity"),
                                ({"type": "number"}, "1e999", "1e999"), ({"type": "array"}, "[1, NaN]", "[1, NaN]"), ({"type": "array"}, deep, deep),
                                ({"type": 5}, "1", "1"), ({"type": [{}]}, "1", "1"), ({"type": {"a": 1}}, "1", "1"), ({"anyOf": 5}, "1", "1"),
                                ({"type": ["integer", "null"]}, "null", None), ({"type": ["integer", "null"]}, "7", 7), ("x", "1", "1"),
@@ -156,8 +159,15 @@ def main():
             c = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
             c.connect()
             one = c.sock
+            nested = "[" * 5000  # a string, regardless of its contents
+            for _ in range(serve.JSON_DEPTH - 1):
+                nested = {"x": nested}
             for what, code, body, way in (
                     ("no such path", 404, good, ("/v1/embeddings", KEY)), ("no key", 401, good, ("/v1/chat/completions", {})),
+                    ("at the limit", 200, dict(good, extra=nested), None),
+                    ("over the limit", 400, dict(good, extra=[nested]), None),
+                    ("nested arguments", 400, dict(messages=[{"role": "assistant", "tool_calls": [
+                        {"function": {"name": "f", "arguments": json.dumps({"a": [nested]})}}]}]), None),
                     ("a list", 400, [], None), ("no JSON", 400, b"{", None), ("deep", 400, b'{"messages": ' + b"[" * 100000 + b"]" * 100000 + b"}", None),
                     ("a name that is an object", 400, f({}), None), ("a name that is a list", 400, f(["f"]), None), ("no name", 400, f(None), None),
                     ("a function that is text", 400, dict(good, tools=[{"type": "function", "function": "f"}]), None),
