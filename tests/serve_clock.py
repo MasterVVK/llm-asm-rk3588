@@ -43,6 +43,11 @@ def engine():
             kept, _ = struct.unpack("<II", text[:8]); text = had[:kept] + text[8:]
         cut = bool(most) and len(text) - kept > most + most // 8
         log.write("part %s\n" % limit())
+        # Let the test finish its checks while this part is still being read.
+        hold = os.environ.get("FAKE_HOLD")
+        while hold and os.path.exists(hold):
+            if select.select([i], [], [], 0.05)[0]:  # stop, or the server died
+                break
         time.sleep(float(os.environ["FAKE_READ"]) if "FAKE_DEAF" in os.environ else 0)
         stopped = bool(select.select([i], [], [], 0 if "FAKE_DEAF" in os.environ else float(os.environ["FAKE_READ"]))[0])
         if "FAKE_DIES" in os.environ:
@@ -462,7 +467,7 @@ class Server:
         self.p = subprocess.Popen(self.argv, stderr=open(self.err, "a"), preexec_fn=before, env=dict(os.environ, FAKE_LOG=self.log, FAKE_LIMIT=os.path.join(CPU, "policy4", "scaling_max_freq"),
                                                                                   **dict({"FAKE_READ": "0.3", "FAKE_WORD": "0.05"}, **env)))
         atexit.register(self.p.kill)
-        for _ in range(200):
+        for _ in range(600):
             if self.p.poll() is not None:
                 return
             try: self.ask("GET", "/health"); return
@@ -476,9 +481,14 @@ class Server:
 
     def chat(self, text="Привет", words=5): return self.ask("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": text}], "max_tokens": words})
 
-    def leaves(self, text, words, after):
+    def stream(self, text, words):
         x = socket.create_connection(("127.0.0.1", self.port)); b = json.dumps({"messages": [{"role": "user", "content": text}], "max_tokens": words, "stream": True}).encode()
-        x.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(b) + b); time.sleep(after); x.close()
+        x.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(b) + b)
+        return x
+
+    def leaves(self, text, words, after):
+        with self.stream(text, words):
+            time.sleep(after)
 
     def lines(self): return open(self.log).read().splitlines()
     def told(self): return open(self.err).read()
@@ -486,8 +496,8 @@ class Server:
 
 
 def soon(what, s=5):
-    t0 = time.time()
-    while not (r := what()) and time.time() - t0 < s:
+    t0 = time.monotonic()
+    while not (r := what()) and time.monotonic() - t0 < s:
         time.sleep(0.02)
     return r
 
@@ -516,8 +526,12 @@ check(s.lines()[k] == "part %d" % FULL["policy4"] and r["timings"]["cooled_ms"] 
 hot(78); s.leaves("Уйду в чтении", 5, 0.15); check(soon(quiet, 2), "a client that leaves while it is read", limits())
 s.leaves("Уйду в ответе", 60, 0.45); check(soon(quiet, 2), "a client that leaves in the answer", limits()); s.ends(); check(quiet() and s.p.returncode == 0, "the end", s.told())
 for name, sig in ("SIGTERM amid a part", signal.SIGTERM), ("Ctrl-C amid a part", signal.SIGINT), ("the terminal is gone amid a part", signal.SIGHUP):
-    fresh(); s = Started(FAKE_READ="1.5"); t = threading.Thread(target=lambda: contextlib.suppress(OSError, http.client.HTTPException).__enter__() or s.leaves(big, 5, 4)); t.start()
-    a = soon(lambda: limits() == LOWERED); s.ends(sig); t.join(); check(a and quiet() and s.p.returncode == 0, name, (a, limits(), s.p.returncode, s.told()))
+    fresh()
+    s = Started(FAKE_READ="1.5")
+    with s.stream(big, 5):
+        a = soon(lambda: s.lines() == ["part %d" % (LOW * 1000)], 30)
+        s.ends(sig)
+    check(a and quiet() and s.p.returncode == 0, name, (a, limits(), s.p.returncode, s.told()))
 fresh(); s = Started(FAKE_READ="9", FAKE_DEAF="1"); s.leaves(big, 5, 0.3); s.p.send_signal(signal.SIGTERM); time.sleep(0.8); a = limits(); s.p.send_signal(signal.SIGTERM); soon(quiet, 4)
 check(a == LOWERED and quiet() and s.lines() == ["part %d" % (LOW * 1000)], "SIGTERM twice: they are back although the engine is still at its part", (a, limits(), s.p.poll(), s.lines(), s.told()))
 fresh(); s = Started(FAKE_READ="1", before=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN)); s.p.send_signal(signal.SIGHUP); c, _ = s.chat(big, 3); check(c == 200 and quiet() and s.p.poll() is None, "   but not one that was started to outlive it (nohup)", (c, limits(), s.p.poll())); s.ends()
@@ -526,20 +540,46 @@ fresh(); s = Started(FAKE_READ="9", FAKE_DEAF="1", more=slow); s.leaves(big, 5, 
 check(a and quiet() and "Traceback" not in s.told(), "SIGTERM once more while they are put back changes nothing", (a, limits(), s.told()))
 os.unlink(os.path.join(F, "writes")); fresh(); s = Started(FAKE_READ="1.5", more=slow); s.leaves(big, 5, 0.3); s.p.send_signal(signal.SIGTERM); a = soon(lambda: os.path.exists(os.path.join(F, "writes")), 8); s.p.send_signal(signal.SIGTERM); s.p.wait(30)
 check(a and quiet() and "Traceback" not in s.told(), "   nor when it is the second one", (a, limits(), s.told()))
-fresh(); s = Started(FAKE_READ="4"); t = threading.Thread(target=s.leaves, args=(big, 5, 3)); t.start(); soon(lambda: limits() == LOWERED); a = limits()
-r1 = subprocess.run([sys.executable, s.argv[1], "--restore-clock"], capture_output=True, text=True); b = limits(), os.path.exists(MARK)
-F2 = os.path.join(F, "second"); os.makedirs(F2, exist_ok=True); again = lambda: subprocess.run([*s.argv[:s.argv.index("--port") + 1], "1", *s.argv[s.argv.index("--port") + 2:]], capture_output=True, text=True, env=dict(os.environ, FAKE_LOG=os.path.join(F2, "log"), FAKE_LIMIT=os.path.join(CPU, "policy4", "scaling_max_freq"), FAKE_READ="1", FAKE_WORD="1"), timeout=30); r2 = again(); c = limits(), os.path.exists(MARK)
-check(a == LOWERED and r1.returncode == 1 and "a server that runs" in r1.stderr and b == (LOWERED, True) and r2.returncode == 1 and "it puts them back" in r2.stderr and "cannot be put back" in r2.stderr and c == (LOWERED, True), "while a server reads in the lower clocks no other one touches them, nor does --restore-clock", (a, r1, b, r2, c)); t.join(); a = soon(quiet); r2 = again(); s.ends()
+
+@contextlib.contextmanager
+def reading():
+    """One real client stays connected until the other processes have finished."""
+    fresh()
+    hold = os.path.join(F, "reading")
+    put(hold, "")
+    try:
+        s = Started(FAKE_HOLD=hold, FAKE_READ="0")
+        with s.stream(big, 5):
+            if not soon(lambda: s.lines() == ["part %d" % (LOW * 1000)], 30):
+                raise AssertionError(("not reading at the lower clocks", s.lines(), s.told()))
+            yield s
+    finally:
+        os.unlink(hold)
+
+
+with reading() as s:
+    a = limits()
+    r1 = subprocess.run([sys.executable, s.argv[1], "--restore-clock"], capture_output=True, text=True, timeout=30)
+    b = limits(), os.path.exists(MARK)
+    F2 = os.path.join(F, "second"); os.makedirs(F2, exist_ok=True); again = lambda: subprocess.run([*s.argv[:s.argv.index("--port") + 1], "1", *s.argv[s.argv.index("--port") + 2:]], capture_output=True, text=True, env=dict(os.environ, FAKE_LOG=os.path.join(F2, "log"), FAKE_LIMIT=os.path.join(CPU, "policy4", "scaling_max_freq"), FAKE_READ="1", FAKE_WORD="1"), timeout=30); r2 = again(); c = limits(), os.path.exists(MARK)
+    check(a == LOWERED and r1.returncode == 1 and "a server that runs" in r1.stderr and b == (LOWERED, True) and r2.returncode == 1 and "it puts them back" in r2.stderr and "cannot be put back" in r2.stderr and c == (LOWERED, True), "while a server reads in the lower clocks no other one touches them, nor does --restore-clock", (a, r1, b, r2, c))
+a = soon(quiet, 30); r2 = again(); s.ends()
 check(a and quiet() and r2.returncode == 1 and "another server has it" in r2.stderr, "   and it puts them back itself; a second server with the key does not start beside it", (limits(), r2))
 fresh(); hot(78); put(MARK, json.dumps({"policy4": 2304000, "policy6": 2208000})); asked("policy4", LOW * 1000); asked("policy6", LOW * 1000); s = Server(look=0); a = s.told(); c, r = s.chat(big, 3); x = s.lines()
 check("policy4: else 2304, policy6: else 2208" in a and c == 200 and x[0] == "part %d" % (LOW * 1000) and limits() == dict(FULL, policy6=2208000), "a server that begins on a hot board after one that was killed: the mark says what the limits are", (a, x, limits())); s.ends()
 fresh(); hot(78); s = Server(look=0); a = "until then nobody knows" in s.told(); k = threading.Timer(1.5, lambda: hot(72)); k.start(); t0 = time.time(); c, r = s.chat(big, 3); x = s.lines(); check(a and c == 200 and time.time() - t0 > 1.9 and x[0] == "part %d" % (LOW * 1000) and quiet(), "a server that began on a hot board has the lower clocks once the limits can be seen", (a, x, s.told())); s.ends()
 fresh(); s = Started(FAKE_READ="0.5", FAKE_DIES="1"); s.leaves(big, 5, 1); s.p.wait(60); check(quiet() and s.p.returncode == 1 and "engine gone" in s.told(), "the engine ends amid a part", (limits(), s.p.returncode, s.told()))
-fresh(); s = Started(FAKE_READ="3"); s.leaves(big, 5, 0.5); s.ends(signal.SIGKILL); a = limits(), os.path.exists(MARK), os.path.exists(MARK) and os.stat(MARK).st_mode & 0o777
+with reading() as s:
+    s.ends(signal.SIGKILL)
+a = limits(), os.path.exists(MARK), os.path.exists(MARK) and os.stat(MARK).st_mode & 0o777
 r = subprocess.run([sys.executable, s.argv[1], "--restore-clock"], capture_output=True, text=True); check(a == (LOWERED, True, 0o600) and r.returncode == 0 and quiet() and "put back" in r.stderr, "killed amid a part: --restore-clock puts them back", (a, r, limits()))
 r = subprocess.run([sys.executable, s.argv[1], "--restore-clock"], capture_output=True, text=True); check((r.returncode, r.stderr) == (0, "") and quiet(), "   and once more: nothing to do", r)
-fresh(); s = Started(FAKE_READ="3"); s.leaves(big, 5, 0.5); s.ends(signal.SIGKILL); a = limits(); hot(60); s = Server(); check(a == LOWERED and quiet() and "put back" in s.told(), "killed amid a part: the next server puts them back", (a, limits(), s.told())); s.ends()
-fresh(); s = Started(FAKE_READ="3"); s.leaves(big, 5, 0.5); s.ends(signal.SIGKILL); a = limits(); hot(60); s = Server(args=()); check(a == LOWERED and quiet() and "put back" in s.told() and s.p.poll() is None, "   and by a server without the key", (a, limits(), s.told())); s.ends()
+with reading() as s:
+    s.ends(signal.SIGKILL)
+a = limits(); hot(60); s = Server(); check(a == LOWERED and quiet() and "put back" in s.told(), "killed amid a part: the next server puts them back", (a, limits(), s.told())); s.ends()
+with reading() as s:
+    s.ends(signal.SIGKILL)
+a = limits(); hot(60); s = Server(args=()); check(a == LOWERED and quiet() and "put back" in s.told() and s.p.poll() is None, "   and by a server without the key", (a, limits(), s.told())); s.ends()
 for args, cool, words in ((("--hot-clock", "2017"), "66", "has no clock of 2017 MHz"), (("--hot-clock", "2400"), "66", "no clock goes above 2400 MHz"), (("--hot-clock", str(LOW)), "", "--hot-clock: with --cool"),
                           (("--hot-clock", str(LOW), "--hot-cool", "86"), "66", "from its to 85"), (("--hot-clock", str(LOW), "--hot-cool", "60"), "66", "from its to 85"), (("--hot-clock-off", OFF), "66", "only with --hot-clock")):
     fresh(); s = Server(args=args, cool=cool); check(s.p.poll() not in (None, 0) and words in s.told() and quiet(), "does not start: " + " ".join(args[:4]), (s.p.poll(), s.told()))
