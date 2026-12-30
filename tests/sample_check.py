@@ -4,6 +4,9 @@ tokens that `asm-llm --serve` draws (aarch64/sample.s) against the same rules wr
 
 1. One token after a prompt, by many settings and seeds: from the prompt's logits (--dump-logits) these rules must
    choose the same token.
+   (Round 6) Also said without the rules' model: no token has more than top-k - 1 logits above it, and with temperature 0
+   or a top-p that leaves one token it is the largest logit, whatever the other settings. The model must be one whose
+   logits are near each other (tests/tiny_model.py --hot 0): the line "the lowest place drawn" shows whether it is.
 2. An answer with penalties, token by token: the logits of each step come from a prompt that holds the answer so far.
 3. A request's settings end with it. With --drafts (such as "--mtp FILE --mtp-spec --mtp-draft 3"): the same seeds give
    the same texts as without them (with --head-pq all but surely: aarch64/heads.s).
@@ -112,7 +115,7 @@ class Engine:
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--runner", default="")
-    ap.add_argument("--drafts", default="")
+    ap.add_argument("--drafts", action="append", default=[], help="may be given more than once: each is one more engine")
     ap.add_argument("--quick", action="store_true", help="fewer seeds and tokens")
     ap.add_argument("engine")
     ap.add_argument("model")
@@ -138,8 +141,12 @@ def main():
     # 1. one token
     text = "The three things that I like best about the sea are"
     kinds = [dict(temp=1.0, top_p=0.95, top_k=20), dict(temp=0.7, top_p=0.8, top_k=20), dict(temp=1.5), dict(temp=2.5, top_p=0.99, top_k=100),
-             dict(temp=1.0, min_p=0.05), dict(temp=1.0, top_k=1), dict(temp=1.0, top_p=0.0), dict(temp=0.0), dict(temp=1e-3, top_k=5)]
-    done, seen = 0, set()
+             dict(temp=1.0, min_p=0.05), dict(temp=1.0, top_k=1), dict(temp=1.0, top_p=0.0), dict(temp=0.0), dict(temp=1e-3, top_k=5),
+             # (round 6) the limits: a top_p that leaves one token, top_p 1 with a small k, a k above the engine's 256, and
+             # temperature 0 with every other setting, where none of them may matter
+             dict(temp=1.0, top_p=1e-6), dict(temp=1.0, top_p=1.0, top_k=3), dict(temp=1.5, top_k=1000),
+             dict(temp=0.0, top_p=0.3, top_k=7, min_p=0.5), dict(temp=3.0, top_k=2)]
+    done, seen, places = 0, set(), {}
     for i, d in enumerate(kinds):
         for s in range(2 if a.quick or i > 4 else 6):
             d["seed"] = (i * 1000 + s) * (1 if s % 2 else 0x123456789ABCDEF) & (1 << 64) - 1
@@ -147,13 +154,22 @@ def main():
             logits = eng.logits()
             want, gap = choose(logits, n, [], **d)
             check("token after the prompt, %s" % d, out[0] if out else ("the end", why), ("the end", 0) if want in ends else want, gap)
+            if out:                     # said without the model of the rules: the place of the token among the logits
+                place = sum(1 for x in logits if x > logits[out[0]])
+                most = 1 if d["temp"] == 0 or d.get("top_p", 1) < 1e-3 else min(d.get("top_k") or KMAX, KMAX)
+                if place >= most:
+                    bad += 1
+                    print("WRONG token after the prompt, %s: %d has %d logits above it, more than %d are not allowed" % (d, out[0], place, most - 1))
+                places[i] = max(places.get(i, 0), place)
             done += 1
             seen.add(want)
     print("1. %d tokens after a prompt of %d, %d different ones: %d wrong, %d on an edge" % (done, n, len(seen), bad, near))
+    print("1. the lowest place drawn per kind (0 = the largest logit): %s" % " ".join("%d" % places.get(i, -1) for i in range(len(kinds))))
     # 2. penalties
     first, _, _ = eng.run(text, 12)
     size = 6 if a.quick else 14
-    for d in (dict(temp=1.0, top_p=0.95, top_k=20, presence=1.5, frequency=0.5, seed=7), dict(temp=0.0, presence=2.0, frequency=1.0, seed=0)):
+    for d in (dict(temp=1.0, top_p=0.95, top_k=20, presence=1.5, frequency=0.5, seed=7), dict(temp=0.0, presence=2.0, frequency=1.0, seed=0),
+              dict(temp=0.0, presence=-2.0, frequency=-1.0, seed=0), dict(temp=1.0, top_k=20, presence=-1.0, frequency=0.5, seed=9)):
         was = bad
         out, n, why = eng.run(first, size, **d)
         for i in range(len(out)):
@@ -170,14 +186,15 @@ def main():
     stays = plain[0] != plain[6] or plain[3] != plain[7]
     bad += stays
     print("3. two requests again after others with penalties: %s" % ("WRONG %s" % plain if stays else "the same"))
-    if a.drafts:
-        eng.close()
-        eng = Engine(argv + shlex.split(a.drafts), False)
+    for more in a.drafts:
+        code = eng.close()
+        bad += code != 0
+        eng = Engine(argv + shlex.split(more), False)
         for (t, d), want in zip(asked, plain):
             got = eng.run(t, size, **d)[0]
             same = got == want
             bad += not same
-            print("3. %d tokens with drafts, %s: %s" % (len(got), d, "the same" if same else "WRONG %s, without %s" % (got, want)))
+            print("3. %d tokens with %s, %s: %s" % (len(got), more, d, "the same" if same else "WRONG %s, without %s" % (got, want)))
     # 4. the numbers
     for seed in (0, 1, 2, 1 << 63):
         cells = [0] * 64

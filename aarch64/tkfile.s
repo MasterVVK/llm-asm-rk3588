@@ -29,6 +29,9 @@
 // other files of the model or another form of the KV cache (tf_ident), or that has
 // other tokens than the prompt, is not used: a line on stderr says why, and the text
 // is read.
+// The model's files are known again by their size, their first 4096 bytes and 64
+// bytes at each of 256 places (tf_look), not by all their bytes: a file of a model
+// whose bytes were changed in place between those is used. tests/files_bad.py.
 // ============================================================================
         .include "constants.s"
         .arch_extension crc

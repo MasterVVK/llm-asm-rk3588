@@ -86,6 +86,7 @@ echo "models: tests/tiny_model.py"
 TM="python3 $ROOT/tests/tiny_model.py"
 { $TM "$W/m.asmbin" --dim 512 --head-dim 256 && $TM "$W/m2.asmbin" --dim 512 --head-dim 256 --layers 2 &&
   $TM "$W/e.asmbin" --dim 512 --head-dim 256 --layers 2 --end-gain 0 &&
+  $TM "$W/o.asmbin" --dim 512 --head-dim 256 --layers 2 --seed 2 &&
   $TM "$W/n.asmbin" --dim 512 --head-dim 256 --tokenizer-flags 1 --layers 2 &&
   $TM "$W/h.asmbin" --dim 512 --head-dim 256 --layers 2 --hot 0 --end-gain 0 &&
   $TM "$W/m.asmbin" --question 110 > "$W/ids" && $TM "$W/m2.asmbin" --question 110 > "$W/ids2" &&
@@ -104,7 +105,7 @@ T2=2
     { cat "$W/log/heads"; echo "FAIL  models: tests/tiny_head.py"; exit 1; }
 
 # -t: the engine's threads. Beside each other the tests have a core each: one thread, and aarch64/threads.s has
-# nothing to do then. ref_check, mtp_ref_check and head_check therefore run with two, whatever the machine has
+# nothing to do then. ref_check, mtp_ref_check, script_check and head_check therefore run with two, whatever the machine has
 TH=1
 [ "$JOBS" -ge "$CORES" ] || TH=$((CORES / JOBS))
 [ $TH -le 4 ] || TH=4
@@ -121,10 +122,13 @@ cat > "$W/list" <<EOF
 tokenizer_check||$PY/tokenizer_check.py model $E $W/m.asmbin --every 16 --jobs 1
 tokenizer_nfc||$PY/tokenizer_check.py model $E $W/n.asmbin --every 16 --jobs 1
 mtp_budget||$PY/mtp_budget.py $E -m $W/e.asmbin -t $TH --kv f16 --mtp $W/e.asmbin.mtp
-sample_check||$PY/sample_check.py --quick --drafts "--mtp $W/m2.asmbin.mtp --mtp-spec --mtp-draft 3" $E $W/m2.asmbin -t $TH -c 1024 --kv f16
+# (round 6) on h.asmbin: m2.asmbin's largest logit is so far above the rest that every draw of every kind is that token
+# (measured: "1 different ones", answers of 0 tokens), and a top-k that leaves one token too many passes there
+sample_check||$PY/sample_check.py --quick --drafts "--mtp $W/h.asmbin.mtp --mtp-spec --mtp-draft 3" --drafts "--head-pq $W/h.apq3" --drafts "--head-pq $W/h.apq3 --mtp $W/h.asmbin.mtp --mtp-spec --mtp-draft 3" $E $W/h.asmbin -t $TH -c 1024 --kv f16
 serve_joint|IDS=$W/ids2 RUNS=8 TOKENS=12|$PY/serve_joint.py $E $M2 -c 1024 --talks 4
 ref_check||$PY/ref_check.py $E $W/m2.asmbin -t 1 -c 1024 && $PY/ref_check.py $E $W/m2.asmbin -t 2 -c 1024 --kv f16
 mtp_ref_check|SEEDS=8|$PY/mtp_ref_check.py $E $W/e.asmbin -t $T2 -c 1024
+script_check|HEAD=$W/h.apq3|$PY/script_check.py $E $W/h.asmbin -t $T2 -c 1024
 serve_snap||$PY/serve_snap.py $E -m $W/m2.asmbin -t $TH -c 1024 --kv f16
 head_check||$PY/head_check.py $E $W/h.asmbin $W/h.apq3 -t 2 -c 1024
 joint_whole||$PY/joint_whole.py $E -m $W/m2.asmbin --mtp $W/m2.asmbin.mtp --mtp-spec --mtp-draft 3 --head-pq $W/m2.apq3 -t $TH -c 1024 --talks 4
@@ -132,6 +136,7 @@ ple||sh $ROOT/tests/run_all.sh --ple $E $W/p.asmbin $TH
 serve_typing|N=4|$PY/serve_typing.py $S2 --ctx 1024 --talks 3 --port $((PORT + 3)) -- -t $TH --kv f16
 serve_parts|IDS=$W/ids2|$PY/serve_parts.py $E $M2 -c 1024 -- $E $M2 -c 1024 --talks 2
 serve_files|IDS=$W/ids DOC=70 KEEP=$W/files|$PY/serve_files.py $E $M4 -c 1024
+files_bad|IDS=$W/ids2 OTHER_MODEL=$W/o.asmbin KEEP=$W/files_bad|$PY/files_bad.py $E -m $W/m2.asmbin -t $TH --kv f16 --mtp $W/m2.asmbin.mtp --mtp-spec -c 256
 serve_talks|IDS=$W/ids2 RUNS=14|$PY/serve_talks.py $E $M2 -c 1024 -- $E $M2 -c 1024 --talks 3
 serve_cut_stop|IDS=$W/ids2 RUN=256 RUNS=4 ONLY=stop|$PY/serve_cut.py $W/engine_short $M2 -c 2048
 serve_cut_parts|IDS=$W/ids2 RUN=256 RUNS=4 ONLY="parts kept short shared"|$PY/serve_cut.py $W/engine_short $M2 -c 2048
@@ -151,17 +156,20 @@ serve_talks|IDS=$W/ids RUNS=40|$PY/serve_talks.py $E $M4 -c 1024 -- $E $M4 -c 10
 serve_cut|IDS=$W/ids|$PY/serve_cut.py $E $M4 -c 10400
 serve_words|PORT=$((PORT + 2))|$PY/serve_words.py $S4 --ctx 2048 --talks 6 --together 4 -- -t $TH --kv f16
 serve_files|IDS=$W/ids DOC=70 KEEP=$W/files|$PY/serve_files.py $E $M4 -c 1024
+files_bad|IDS=$W/ids2 OTHER_MODEL=$W/o.asmbin KEEP=$W/files_bad|$PY/files_bad.py $E -m $W/m2.asmbin -t $TH --kv f16 --mtp $W/m2.asmbin.mtp --mtp-spec -c 256
 serve_files_talks|IDS=$W/ids DOC=70 KEEP=$W/files3|$PY/serve_files.py $E $M4 -c 1024 --talks 3
 serve_together|PORT=$((PORT + 1))|$PY/serve_together.py $S4 --ctx 2048 --talks 6 --together 4 -- -t $TH --kv f16
 serve_typing||$PY/serve_typing.py $S4 --ctx 2048 --talks 3 --port $((PORT + 3)) -- -t $TH --kv f16
 serve_joint|IDS=$W/ids DRAW=1|$PY/serve_joint.py $E $M4 -c 1024 --talks 4
 serve_parts|IDS=$W/ids|$PY/serve_parts.py $E $M4 -c 1024 -- $E $M4 -c 1024 --talks 2
 sample_check||$PY/sample_check.py --drafts "--mtp $W/m.asmbin.mtp --mtp-spec --mtp-draft 3" $E $W/m.asmbin -t $TH -c 1024 --kv f16
+sample_check_head||$PY/sample_check.py --drafts "--mtp $W/h.asmbin.mtp --mtp-spec --mtp-draft 3" --drafts "--head-pq $W/h.apq3" --drafts "--head-pq $W/h.apq3 --mtp $W/h.asmbin.mtp --mtp-spec --mtp-draft 3" $E $W/h.asmbin -t $TH -c 1024 --kv f16
 mtp_budget||$PY/mtp_budget.py $E -m $W/e.asmbin -t $TH --kv f16 --mtp $W/e.asmbin.mtp
 tokenizer_check||$PY/tokenizer_check.py model $E $W/m.asmbin --jobs 1
 tokenizer_nfc||$PY/tokenizer_check.py model $E $W/n.asmbin --jobs 1
 ref_check||$PY/ref_check.py $E $W/m2.asmbin -t 1 -c 1024 && $PY/ref_check.py $E $W/m2.asmbin -t 2 -c 1024 --kv f16
 mtp_ref_check||$PY/mtp_ref_check.py $E $W/e.asmbin -t $T2 -c 1024
+script_check|HEAD=$W/h.apq3 FULL=1|$PY/script_check.py $E $W/h.asmbin -t $T2 -c 1024
 serve_snap||$PY/serve_snap.py $E -m $W/m2.asmbin -t $TH -c 1024 --kv f16
 head_check||$PY/head_check.py $E $W/h.asmbin $W/h.apq3 -t 2 -c 1024
 joint_whole||$PY/joint_whole.py $E -m $W/m2.asmbin --mtp $W/m2.asmbin.mtp --mtp-spec --mtp-draft 3 --head-pq $W/m2.apq3 -t $TH -c 1024 --talks 4
