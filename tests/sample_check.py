@@ -142,7 +142,7 @@ def main():
     text = "The three things that I like best about the sea are"
     kinds = [dict(temp=1.0, top_p=0.95, top_k=20), dict(temp=0.7, top_p=0.8, top_k=20), dict(temp=1.5), dict(temp=2.5, top_p=0.99, top_k=100),
              dict(temp=1.0, min_p=0.05), dict(temp=1.0, top_k=1), dict(temp=1.0, top_p=0.0), dict(temp=0.0), dict(temp=1e-3, top_k=5),
-             # (round 6) the limits: a top_p that leaves one token, top_p 1 with a small k, a k above the engine's 256, and
+             # the limits: a top_p that leaves one token, top_p 1 with a small k, a k above the engine's 256, and
              # temperature 0 with every other setting, where none of them may matter
              dict(temp=1.0, top_p=1e-6), dict(temp=1.0, top_p=1.0, top_k=3), dict(temp=1.5, top_k=1000),
              dict(temp=0.0, top_p=0.3, top_k=7, min_p=0.5), dict(temp=3.0, top_k=2)]

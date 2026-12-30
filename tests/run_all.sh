@@ -83,13 +83,20 @@ EOF
 fi
 
 echo "models: tests/tiny_model.py"
+# o.asmbin: m2.asmbin with other weights, for files_bad.py's file of another model. k.asmbin: answers of any
+# tokens that end by themselves, and ids_cyr, a text in Cyrillic with a few Latin words: with --keep-script the rules of
+# aarch64/script.s are on in the answers beside others (m2.asmbin's few frequent tokens are the largest logit by far,
+# and the option changes none of its answers: measured)
+CYR="Почему небо голубое и откуда берётся цвет заката над рекой? Свет солнца проходит через воздух, и короткие волны рассеиваются сильнее длинных, поэтому днём мы видим синий цвет, а вечером красный. Море повторяет цвет неба, но вода сама поглощает красные лучи. В горах воздух чище, и небо кажется темнее. Зимой снег отражает почти весь свет, а летом трава и лес берут свою часть. Учёные называют это словом scattering, а закон носит имя Rayleigh. Если подняться выше облаков, небо станет почти чёрным, потому что там мало воздуха. Ночью мы видим звёзды, потому что свет солнца не мешает. Река несёт воду к морю, ветер гонит облака, и дождь возвращает воду земле. Так устроен круг воды, который в книгах называют water cycle. Птицы летят на юг осенью и возвращаются весной, когда тает лёд и день становится длиннее."
 TM="python3 $ROOT/tests/tiny_model.py"
 { $TM "$W/m.asmbin" --dim 512 --head-dim 256 && $TM "$W/m2.asmbin" --dim 512 --head-dim 256 --layers 2 &&
   $TM "$W/e.asmbin" --dim 512 --head-dim 256 --layers 2 --end-gain 0 &&
-  $TM "$W/o.asmbin" --dim 512 --head-dim 256 --layers 2 --seed 2 &&
   $TM "$W/n.asmbin" --dim 512 --head-dim 256 --tokenizer-flags 1 --layers 2 &&
   $TM "$W/h.asmbin" --dim 512 --head-dim 256 --layers 2 --hot 0 --end-gain 0 &&
   $TM "$W/m.asmbin" --question 110 > "$W/ids" && $TM "$W/m2.asmbin" --question 110 > "$W/ids2" &&
+  $TM "$W/o.asmbin" --dim 512 --head-dim 256 --layers 2 --seed 2 &&
+  $TM "$W/k.asmbin" --dim 512 --head-dim 256 --layers 2 --hot 0 &&
+  $TM "$W/m2.asmbin" --encode "$CYR" > "$W/ids_cyr" &&
   $TM "$W/p.asmbin" --dim 2048 --head-dim 256 --low-rank 64 --layers 2 --ple; } > "$W/log/models" 2>&1 ||
     { cat "$W/log/models"; echo "FAIL  models"; exit 1; }
 # the same seed, the same bytes
@@ -101,7 +108,8 @@ rm -f "$W"/again.asmbin*
 T2=2
 [ "$CORES" -ge 2 ] || T2=1
 { python3 "$ROOT/tests/tiny_head.py" "$E" "$W/m2.asmbin" "$W/m2.apq3" -t $T2 -c 1024 &&
-  python3 "$ROOT/tests/tiny_head.py" "$E" "$W/h.asmbin" "$W/h.apq3" -t $T2 -c 1024; } > "$W/log/heads" 2>&1 ||
+  python3 "$ROOT/tests/tiny_head.py" "$E" "$W/h.asmbin" "$W/h.apq3" -t $T2 -c 1024 &&
+  python3 "$ROOT/tests/tiny_head.py" "$E" "$W/k.asmbin" "$W/k.apq3" -t $T2 -c 1024; } > "$W/log/heads" 2>&1 ||
     { cat "$W/log/heads"; echo "FAIL  models: tests/tiny_head.py"; exit 1; }
 
 # -t: the engine's threads. Beside each other the tests have a core each: one thread, and aarch64/threads.s has
@@ -122,10 +130,14 @@ cat > "$W/list" <<EOF
 tokenizer_check||$PY/tokenizer_check.py model $E $W/m.asmbin --every 16 --jobs 1
 tokenizer_nfc||$PY/tokenizer_check.py model $E $W/n.asmbin --every 16 --jobs 1
 mtp_budget||$PY/mtp_budget.py $E -m $W/e.asmbin -t $TH --kv f16 --mtp $W/e.asmbin.mtp
-# (round 6) on h.asmbin: m2.asmbin's largest logit is so far above the rest that every draw of every kind is that token
+# on h.asmbin: m2.asmbin's largest logit is so far above the rest that every draw of every kind is that token
 # (measured: "1 different ones", answers of 0 tokens), and a top-k that leaves one token too many passes there
 sample_check||$PY/sample_check.py --quick --drafts "--mtp $W/h.asmbin.mtp --mtp-spec --mtp-draft 3" --drafts "--head-pq $W/h.apq3" --drafts "--head-pq $W/h.apq3 --mtp $W/h.asmbin.mtp --mtp-spec --mtp-draft 3" $E $W/h.asmbin -t $TH -c 1024 --kv f16
 serve_joint|IDS=$W/ids2 RUNS=8 TOKENS=12|$PY/serve_joint.py $E $M2 -c 1024 --talks 4
+joint_whole_keep|WORDS=$W/ids_cyr|$PY/joint_whole.py $E -m $W/k.asmbin --mtp $W/k.asmbin.mtp --mtp-spec --mtp-draft 3 --head-pq $W/k.apq3 -t $TH -c 1024 --talks 4 --keep-script 1000
+serve_joint_keep|IDS=$W/ids_cyr RUNS=8 TOKENS=12|$PY/serve_joint.py $E -m $W/h.asmbin -t $TH --kv f16 --mtp $W/h.asmbin.mtp --mtp-spec --head-pq $W/h.apq3 -c 1024 --talks 4 --keep-script 1000
+serve_joint_fixed|IDS=$W/ids_cyr RUNS=8 TOKENS=12 DRAW=2|$PY/serve_joint.py $E -m $W/h.asmbin -t $TH --kv f16 --mtp $W/h.asmbin.mtp --mtp-spec --head-pq $W/h.apq3 -c 1024 --talks 4 --keep-script 1000
+serve_talks_one|IDS=$W/ids2 RUNS=40|$PY/serve_talks.py $E $M2 -c 263 -- $E $M2 -c 263 --talks 1
 ref_check||$PY/ref_check.py $E $W/m2.asmbin -t 1 -c 1024 && $PY/ref_check.py $E $W/m2.asmbin -t 2 -c 1024 --kv f16
 mtp_ref_check|SEEDS=8|$PY/mtp_ref_check.py $E $W/e.asmbin -t $T2 -c 1024
 script_check|HEAD=$W/h.apq3|$PY/script_check.py $E $W/h.asmbin -t $T2 -c 1024
@@ -162,6 +174,8 @@ serve_together|PORT=$((PORT + 1))|$PY/serve_together.py $S4 --ctx 2048 --talks 6
 serve_typing||$PY/serve_typing.py $S4 --ctx 2048 --talks 3 --port $((PORT + 3)) -- -t $TH --kv f16
 serve_joint|IDS=$W/ids DRAW=1|$PY/serve_joint.py $E $M4 -c 1024 --talks 4
 serve_parts|IDS=$W/ids|$PY/serve_parts.py $E $M4 -c 1024 -- $E $M4 -c 1024 --talks 2
+# m.asmbin has the weakness of m2.asmbin: 2 different tokens in 28 draws, a second one only at temperature 2.5
+# and 3 (measured). This line stays for the drafts of four layers; the rules are tested by sample_check_head, on h.asmbin
 sample_check||$PY/sample_check.py --drafts "--mtp $W/m.asmbin.mtp --mtp-spec --mtp-draft 3" $E $W/m.asmbin -t $TH -c 1024 --kv f16
 sample_check_head||$PY/sample_check.py --drafts "--mtp $W/h.asmbin.mtp --mtp-spec --mtp-draft 3" --drafts "--head-pq $W/h.apq3" --drafts "--head-pq $W/h.apq3 --mtp $W/h.asmbin.mtp --mtp-spec --mtp-draft 3" $E $W/h.asmbin -t $TH -c 1024 --kv f16
 mtp_budget||$PY/mtp_budget.py $E -m $W/e.asmbin -t $TH --kv f16 --mtp $W/e.asmbin.mtp

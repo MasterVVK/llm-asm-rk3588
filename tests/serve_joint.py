@@ -8,7 +8,8 @@ ENGINE_CMD is a command line of `asm-llm ... --serve` with a v7 file (without --
 a file of tokens (with commas) of which the prompts are cut. LANES (4): answers at once at most; RUNS (12): prompts; TOKENS (24), LEAST (1): tokens
 of an answer; PROMPT (41): of a prompt's own part, about; SEED; ON (1): some prompts go on from an earlier answer; PLAIN (20): requests of the ordinary kind, in percent, MOVES (100): how many of 1000
 tokens of theirs are followed by the byte that puts the answer beside the others; STOPS (10): how many of 1000 tokens are followed by a stop; JOINS (50): how soon, in percent, the next one
-joins; DRAW=1: every second answer is drawn with settings of its own."""
+joins; DRAW=1: every second answer is drawn with settings of its own; DRAW=2: every answer with the same settings and seed, as with
+the server's --fixed-draw and a temperature (there the seed is the server's own each time; no penalty: with --head-pq the tokens come from the short list of sample.s's pick_list)."""
 import os, random, struct, subprocess, sys, time
 
 FROM0, IDS, DRAW, JOIN = 1 << 14, 1 << 16, 1 << 17, 1 << 23
@@ -71,6 +72,7 @@ def main():
     for i in range(runs):
         n = rnd.choice([k for k in (1, 2, 3, 9, 17, 30, 41) if k <= env("PROMPT", 41)]) + rnd.randrange(4); at = rnd.randrange(len(text) - n)
         draw = (0.8, 0.95, 0.0, 40, 0.5 * (i % 4 == 1), 1.0, 1000 + i) if env("DRAW", 0) and i % 2 else None
+        if env("DRAW", 0) == 2: draw = (0.8, 0.95, 0.0, 40, 0.0, 0.0, 7)    # (one setting for all, as with scripts/serve.py --fixed-draw)
         ids, limit = text[at:at + n], rnd.randrange(env("LEAST", 1), most + 1) if i % 3 else most
         base = i - 4 if env("ON", 1) and i >= 4 and i % 4 == 0 and want[i - 4][3] else None    # the text of an earlier one, its answer and more
         if base is not None: ids = want[base][0] + want[base][3] + ids; n = len(ids)

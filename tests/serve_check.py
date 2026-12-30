@@ -370,12 +370,24 @@ def main():
         "mali fb000000.gpu: Clearing BASE_MEM_UNCACHED_GPU flag to avoid MMA violation",
         "mali fb000000.gpu: GPU activity takes longer than time interval: 130085970 ns > 106503250 ns")]
     fault = [(0, "RKNPU: job timeout")]
+    def children(pid):
+        """the processes whose parent is pid, by /proc (no pgrep: a small system has none)"""
+        found = []
+        for name in os.listdir("/proc"):
+            if name.isdigit():
+                try:
+                    with open("/proc/%s/stat" % name) as f:
+                        if int(f.read().rsplit(")", 1)[1].split()[1]) == pid:
+                            found.append(int(name))
+                except (OSError, ValueError, IndexError):   # (it has ended meanwhile)
+                    pass
+        return found
     def deaf(case):
         what, kernel, stays = case
         s = Server(serve, left_s=1, kernel=kernel or [], unread=kernel is None)
         s.leave("deaf-2", "rst", 0.4)       # (when the engine has fallen silent)
         got = s.ask("after-deaf")
-        e = [int(x) for x in subprocess.run(["pgrep", "-P", str(s.p.pid)], capture_output=True, text=True).stdout.split()]
+        e = children(s.p.pid)
         time.sleep(0.5)
         if not stays and not got.startswith("no answer") or stays and got:
             bad.append("a deaf engine, %s: %r" % (what, got[:90]))

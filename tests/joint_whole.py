@@ -13,7 +13,9 @@ that takes the whole head (sample.s: smp_whole), and such an answer has no draft
   - B's tokens are those that the same request gets alone (asked before, without bit 23), and A's too;
   - the engine's own count at its end ("[asm-llm] joint  : .. T tokens a pass of R rows", the last such line is B's when B
     has two tokens or more): a token and a row a pass, 1.00 and 1.00. A row more is a draft that A left behind.
-At least one A must have had drafts and ended by itself, or the test has shown nothing (it says so and fails)."""
+At least one A must have had drafts and ended by itself, or the test has shown nothing (it says so and fails).
+WORDS names a file of tokens (with commas) of which the prompts are drawn instead of the whole vocabulary: those of a
+text in Cyrillic, for an engine with --keep-script (aarch64/script.s; joint.s keeps each answer's state of it).""" 
 import os, random, re, struct, subprocess, sys, tempfile
 
 FROM0, IDS, DRAW, JOIN = 1 << 14, 1 << 16, 1 << 17, 1 << 23
@@ -26,6 +28,9 @@ with open(cmd[cmd.index("-m") + 1], "rb") as f:
 vocab, chat = struct.unpack_from("<I", head, 32)[0], struct.unpack_from("<8I", head, 192)
 rnd = random.Random(int(os.environ.get("SEED") or 1))
 words = [i for i in range(*((1000, 20000) if vocab > 40000 else (256, vocab - 64))) if i not in chat]
+if os.environ.get("WORDS"):          # prompts of these tokens instead (a text in Cyrillic: with --keep-script the rules are on)
+    with open(os.environ["WORDS"]) as f:
+        words = [int(x) for x in f.read().replace(",", " ").split()]
 
 
 class Engine:

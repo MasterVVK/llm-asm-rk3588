@@ -201,12 +201,14 @@ print(f"its file's TF_IDENT {state[8:16].hex()}, the model's own {good[8:16].hex
 open(p, "wb").write(state)
 b.ask(other, 1, FROM0); b.said()
 e = b.ask(doc + ask1, path=p)
-# A known limit, said and not counted: the engine does not read all of a model's file to know it again, so a file of the
-# model with a few other bytes between the places it looks at is used. (Another model, re-exported: nearly every byte is
-# another one, and the line above with OTHER_MODEL has to refuse it.) After bytes of a model's file are changed in place,
-# the files of --docs have to be deleted.
-print("a file of the model with 64 other bytes (at %d, of %d): %s" % (at, len(raw), "not used" if e["file"] == 3 and e["kept"] == 0 else
-      "used, a known limit: the answer is " + ("the other model's" if same(e, own) else "the model's own" if same(e, plain) else "neither's")), flush=True)
+# a known limit, printed and not counted: the engine looks at 20,480 bytes of a model's file (tf_look), since reading all
+# of some 20 GB at every start costs seconds. A model exported again differs in nearly every byte and is refused; after
+# bytes of a model's file are changed in place the --docs files have to be deleted.
+print("%s a file of the model with 64 other bytes (at %d, of %d): %s" % (
+    "known" if e["file"] == 1 else "ok   ", at, len(raw), "not used" if e["file"] == 3 and same(e, plain) else
+    "USED, the answer is " + ("the other model's" if same(e, own) else "the model's own" if same(e, plain) else "neither's") +
+    " (tf_look does not read these bytes)"), flush=True)
+b.said()
 long = turn(r[0], (r * (ctx // len(r) + 2))[:ctx + 20])
 at = cmd.index("-c") + 1
 big = written(cmd[:at] + [str(4 * ctx)] + cmd[at + 1:], "writer_ctx", long, os.path.join(D, "long.state"))
