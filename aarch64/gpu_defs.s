@@ -40,6 +40,10 @@
 
         .equ UK_MAJOR,          1
         .equ UK_MINOR,          31
+        .equ UK_MINOR_LEAST,    25              // the first with cs_fault_report_enable
+                                                // (GC_FAULT_REPORT) in KB_CS_GROUP_CREATE, whose
+                                                // 112 bytes are of UK 1.19; before, that byte
+                                                // had to be 0
 
 // --- union kbase_ioctl_cs_queue_group_create (112 bytes) ---------------------
         .equ GC_TILER_MASK,     0
@@ -198,6 +202,7 @@
         .equ GP_NUM_EXEC_ENGINES, 82
         .equ GP_TLS_ALLOC,      84
         .equ GP_MAX_ID,         128
+        .equ GPU_ARCH_NEED,     0xa8            // architecture major 10, minor 8 (gpu_check_gpu)
 
 // --- state of gpu.s (gpu_st) ----------------------------------------------
         .equ GS_FD,             0

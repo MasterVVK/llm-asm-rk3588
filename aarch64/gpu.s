@@ -355,7 +355,14 @@ gpu_open:
         mov     x1, #-71                // EPROTO
         bl      gpu_err
         b       .Lgo_ret
-3:      str     wzr, [x20]              // SET_FLAGS 0: creates the context
+3:      cmp     w10, #UK_MINOR_LEAST    // an older interface has another queue
+        b.hs    .Lgo_minor              // group create, or refuses this one's
+        ADR_L   x0, s_version_minor     // fields: said here, before a context is made
+        mov     x1, #-71                // EPROTO
+        bl      gpu_err
+        b       .Lgo_ret
+.Lgo_minor:
+        str     wzr, [x20]              // SET_FLAGS 0: creates the context
         ldr     x0, =KB_SET_FLAGS
         mov     x1, x20
         ADR_L   x2, s_set_flags
@@ -372,6 +379,8 @@ gpu_open:
         mov     x0, #GSF_TRACK
         bl      gpu_set_flag
         bl      gpu_read_props
+        tbnz    x0, #63, .Lgo_ret
+        bl      gpu_check_gpu           // before anything is submitted
         tbnz    x0, #63, .Lgo_ret
         bl      gpu_read_glb
         tbnz    x0, #63, .Lgo_ret
@@ -390,6 +399,42 @@ gpu_open:
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
+        ret
+
+// int64 gpu_check_gpu(void) -> 0, or -ENODEV (printed): the GPU is one that
+// the kernels (build/shaders, Valhall v10) are written for: architecture
+// GPU_ARCH_NEED (10.8: the Mali-G610, product 0xa867), by the product id
+// (GPU_ID bits 31..16: architecture major 15..12, minor 11..8), else by the
+// raw GPU_ID; and it has a shader core (the kernels count on no number of
+// them: gpu_queue_init asks for as many compute endpoints as there are).
+gpu_check_gpu:
+        stp     x29, x30, [sp, #-16]!
+        mov     x0, #GP_PRODUCT_ID
+        bl      gpu_prop
+        cbz     x1, 1f
+        lsr     x0, x0, #8
+        b       2f
+1:      mov     x0, #GP_GPU_ID
+        bl      gpu_prop
+        cbz     x1, 7f
+        lsr     x0, x0, #24
+2:      and     x0, x0, #0xff
+        cmp     x0, #GPU_ARCH_NEED
+        b.ne    7f
+        mov     x0, #GP_SHADER_PRESENT
+        bl      gpu_prop
+        cbz     x1, 3f                  // not reported: gpu_queue_init takes four
+        cbz     x0, 8f
+3:      mov     x0, #0
+        b       9f
+7:      ADR_L   x0, s_props_arch
+        mov     x1, #-19                // ENODEV
+        bl      gpu_err
+        b       9f
+8:      ADR_L   x0, s_props_cores
+        mov     x1, #-19
+        bl      gpu_err
+9:      ldp     x29, x30, [sp], #16
         ret
 
 // int64 gpu_read_props(void) -> 0 or -errno: GET_GPUPROPS (size, then data)
@@ -1887,7 +1932,10 @@ s_open:         .asciz "open"
 s_close:        .asciz "close"
 s_version:      .asciz "VERSION_CHECK"
 s_version_major: .asciz "VERSION_CHECK (kernel interface major is not 1)"
+s_version_minor: .asciz "VERSION_CHECK (the kernel's Mali driver is older than this engine can use: its interface is before UK 1.25, as in kbase g18 and older; the GPU is left out)"
 s_set_flags:    .asciz "SET_FLAGS"
+s_props_arch:   .asciz "GET_GPUPROPS (not a GPU of architecture 10.8 as the Mali-G610, product 0xa867, which the kernels are written for; the GPU is left out)"
+s_props_cores:  .asciz "GET_GPUPROPS (the GPU shows no shader core; the GPU is left out)"
 s_mmap_tracking: .asciz "mmap of the tracking page"
 s_mmap_user:    .asciz "mmap of the USER page"
 s_mmap_mem:     .asciz "mmap of GPU memory"
