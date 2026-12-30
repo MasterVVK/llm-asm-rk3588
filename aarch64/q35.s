@@ -33,7 +33,8 @@
         .global q35_validate, dn_step, dn_alloc, q35_gate, q35_rope, q35_shared
         .global g_dn_off, rope_any, q35_prefill, q35_snap, q35_snap_bytes, snp_copy
         .global qp                              // (flow.s)
-        .global pf_all
+        .global pf_all, pf_report
+        .global q35_mixn
         .global g_dn_bytes, dn_delta, snp_nodn, dn_dlt, q35_snap_slots, q35_cut
         .global dn_pend, dn_hsrc, dn_rbuf, q35_dn_flush, dnr_bytes, qp_g1
         .global dnb_head_item, qp_gates, dn_gnorm
@@ -1058,6 +1059,8 @@ q35_prefill:
         .endif
         str     x0, [sp, #QF_TOKS]
         mov     x20, x1                         // n
+        bl      mtn_reset                       // (no MTP entries of its passes yet:
+                                                // mtpn.s; x9 only)
         str     x2, [sp, #QF_LOGITS]
         str     x4, [sp, #QF_START]
         str     x3, [sp, #QF_PASS]              // (set again below)
@@ -1536,7 +1539,11 @@ q35_prefill:
         cbz     x9, 1f                          // makes, unless a state follows it
         mov     x0, sp
         bl      pf_pass
-        cbz     x0, .Lqp_npu_done
+        cbnz    x0, 1f
+        mov     x0, sp                          // it ends here: the MTP block's
+        bl      mtn_pass                        // entries of its tokens, where the
+        cbnz    x0, .Lqp_npu_err                // NPU has its matmuls (mtpn.s)
+        b       .Lqp_npu_done
 1:      ADR_L   x9, ah_on                       // QSA over an f16 cache: in half
         ldr     x9, [x9]                        // precision (attnh.s)
         cbnz    x9, .Lqp_half
@@ -2598,7 +2605,7 @@ pf_pass:
         mov     x0, #0
         cmp     x9, x20
         ccmp    x9, x10, #4, ne
-        b.ne    9f
+        b.ne    2f
         ADR_L   x11, pf_skip + PF_RUN
         cmp     x9, x20
         mov     x9, #PF_SZ
@@ -2607,7 +2614,60 @@ pf_pass:
         stp     x25, x26, [x11, #PF_POS]
         str     xzr, [x11, #PF_SEL]
         mov     x0, #1
+        ret
+2:      ADR_L   x9, pf_cnt                      // (counted for pf_report)
+        ldp     x10, x11, [x9]
+        add     x10, x10, #1
+        add     x11, x11, x26
+        stp     x10, x11, [x9]
+        ret
+
+// void pf_report(void): a line on the last layer of a prompt: the passes that ended at
+// its cache, their tokens, and how many of these have their MTP entries from there
+// (mtpn.s). None, and no line: the layer was made whole.
+pf_report:
+        ADR_L   x9, pf_cnt
+        ldr     x10, [x9]
+        cbz     x10, 9f
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        ldp     x19, x20, [x9]
+        stp     xzr, xzr, [x9]
+        ADR_L   x9, mtn_cnt
+        ldr     x21, [x9]
+        str     xzr, [x9]
+        mov     x0, #2
+        ADR_L   x1, pf_ma
+        bl      write_cstr
+        mov     x0, #2
+        mov     x1, x19
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, pf_mb
+        bl      write_cstr
+        mov     x0, #2
+        mov     x1, x20
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, pf_mc
+        bl      write_cstr
+        mov     x0, #2
+        mov     x1, x21
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, pf_md
+        bl      write_cstr
+        ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
 9:      ret
+        .section .rodata
+pf_ma:  .asciz "[asm-llm] prompt : the last layer ends at its cache in "
+pf_mb:  .asciz " passes, "
+pf_mc:  .asciz " tokens; MTP entries made there: "
+pf_md:  .asciz "\n"
+        .text
 
 // void q35_shift(int64 rows x0): the prompt's per-token buffers that the
 // experts, q4_pf_streams and q4_pf_hy index from token 0 (buf_mbx, buf_mbxb,
@@ -5213,6 +5273,8 @@ dn_par:   .skip 64                              // the heads' job (dn_head_item)
 snp:      .skip 32                              // q35_snap_item's slots, snapshot, bytes, restore
 q35_cut:  .skip 16                              // --serve: a snapshot inside the prompt: its
                                                 // position, its buffer (0: none)
+pf_cnt:   .skip 16                              // pf_report: the passes that ended there
+                                                // and their tokens
 pf_skip:  .skip 8                               // 1: the last layer, only as far as
 pf_all:   .skip 8                               // it is wanted; 1: a request that
           .skip 8 + 2 * PF_SZ                   // wants all of it; PF_CPU, the records

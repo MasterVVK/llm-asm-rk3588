@@ -69,7 +69,7 @@
         .equ SRV_ONE,   22                      // that of a prompt read in parts of so many
                                                 // tokens, one a request
         .equ SRV_JOIN,  23                      // that of an answer beside others (joint.s)
-        .equ SRV_FLAGS, 27                      // the bits of the flags that are in use
+        .equ SRV_FLAGS, 28                      // the bits of the flags that are in use
         .equ SRV_OUT,   4096                    // a token frame: ID, length, bytes
         .equ ROWS_KEPT, 512                     // rows_back: these tokens' rows stay
 
@@ -644,6 +644,11 @@ _start:
         cset    x9, ne
         ADR_L   x10, g_lmh_late
         str     x9, [x10]
+        ldr     x9, [x24, #O_MTPS]      // its entries of a prompt are asked for:
+        ldr     x10, [x24, #O_MTPSPEC]  // those of the prompt's passes with the
+        orr     x9, x9, x10             // NPU (mtpn.s; npu_init: their weights)
+        ADR_L   x10, mtn_want
+        str     x9, [x10]
 2:      bl      model_init
         cmp     x0, #0
         b.ge    1f
@@ -1071,6 +1076,7 @@ _start:
 .Lgpu_reported:
         bl      gd_report               // --gpu-direct: the same
         bl      na_report               // --npu-att: the same
+        bl      pf_report               // the last layer's passes cut short
         bl      nh_report
         .ifdef NPU_PROF
         bl      npu_prof_print
@@ -1921,6 +1927,8 @@ _start:
         //            bit 26: the last layer for every token of the prompt,
         //            not only where an answer or a talk's state begins
         //            (q35.s: pf_layer); the logits are the same
+        //            bit 27: the MTP block's entries of the prompt on the
+        //            threads after it, not in its passes on the NPU (mtpn.s)
         //   ready    0xfffffffc (0xfffffffd: frames without what the talks
         //            hold), vocabulary, KV length, NPU, the prompt's
         //            attention on the NPU, threads (bits 0-7), SRV_FLAGS, the
@@ -2096,6 +2104,9 @@ _start:
         str     x11, [x14]
         ubfx    w11, w10, #26, #1       // the prompt's last layer for every token
         ADR_L   x14, pf_all             // (q35.s: pf_layer)
+        str     x11, [x14]
+        ubfx    w11, w10, #27, #1       // the MTP entries on the threads
+        ADR_L   x14, mtn_off            // (mtpn.s)
         str     x11, [x14]
         ubfx    w11, w10, #10, #1       // the prompt without the GPU
         ADR_L   x14, gx_none
@@ -2449,6 +2460,9 @@ srv_reuse:
         stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
+        bl      mtn_reset               // (MTP entries that the last prompt's
+                                        // passes made and mtp_prefill never
+                                        // counted: not this text's)
         mov     x20, #0                 // the start
         ADR_L   x9, srv_hdr
         ldr     w10, [x9, #12]

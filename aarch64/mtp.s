@@ -46,17 +46,11 @@
         .equ MH_DWT, 140                        // version 2: the type of its dense rows
         .equ MTP_HDR, 256
         .equ DESC_BYTES, 128                    // 16 u64, v6 and v7
-
-        .equ MS_BASE, 0                         // mtp_st: the file's mapping, its
-        .equ MS_SIZE, 8                         // size, hnorm and enorm (F32),
-        .equ MS_HNORM, 16                       // eh_proj (an offset from the
-        .equ MS_ENORM, 24                       // model's mapping, as the
-        .equ MS_EH, 32                          // descriptors'), the head mixer
-        .equ MS_FIN, 40                         // (3 such offsets: q4_mix)
-        .equ MS_SZ, 64
+                                                // (mtp_st: MS_*, constants.s)
 
         .text
         .global mtp_open, mtp_repack, mtp_step, mtp_prefill, g_mtp_path, mtp_on
+        .global mtp_dwt, mpb_kv_put
         .global tf_first, tf_end, tf_mode, tf_fin, mtp_drafts, mtp_hits, mtp_draft
         .global mtp_copy, mtp_trunk_next, mtp_draft_from, mtp_trunk_next2
         .global mtp_draft_tok, mtp_pq_open, mtp_xrms_init, mtp_xrms_write, tf_nohead
@@ -647,19 +641,39 @@ mtp_step:
 // run the block only up to them (tf_kvonly), as nothing reads its output.
 // While MPB or more remain, MPB positions at a time (mtp_kv_batch: the same
 // entries, each matrix read once for them).
+// The entries that the prompt's passes made themselves (mtpn.s: whole blocks
+// of QSA's, noted in mtn_rg) are not made again, but those of the last
+// QSA_R positions and of the rest of their block (mtn_look): what is made
+// here goes through the positions in order, each run from a block's begin (or
+// from a, with the ring as the entries before a left it), and the ring's
+// slots end as the last positions'. With no pass noted, as before.
         .equ    MPB, 8                          // positions of mtp_kv_batch (HC MPB <= MAX_BATCH)
 mtp_prefill:
-        stp     x29, x30, [sp, #-48]!
+        stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
         ADR_L   x19, g_ctx
         mov     x20, x0
         mov     x21, x1
         mov     x22, x2
+        mov     x0, x21                         // from where on all of them
+        mov     x1, x22
+        mov     x2, x20
+        bl      mtn_look
+        mov     x23, x0
         ADR_L   x9, tf_kvonly
         mov     x10, #1
         str     x10, [x9]
-2:      sub     x9, x22, x21
+6:      cmp     x21, x22                        // the next ones that are missing:
+        b.hs    9f                              // x21 .. x24 - 1
+        mov     x0, x21
+        mov     x1, x22
+        mov     x2, x23
+        bl      mtn_gap
+        mov     x21, x0
+        mov     x24, x1
+2:      sub     x9, x24, x21
         cmp     x9, #MPB
         b.lo    1f
         mov     x0, #MPB                        // (--rest: work like a prompt's, a
@@ -670,8 +684,8 @@ mtp_prefill:
         bl      mtp_kv_batch
         add     x21, x21, #MPB
         b       2b
-1:      cmp     x21, x22
-        b.hs    9f
+1:      cmp     x21, x24
+        b.hs    6b
         ldr     x0, [x19, #CTX_BUF_H]
         ldr     x1, [x19, #CTX_BUF_MH]
         ldr     x2, [x19, #CTX_DIM]
@@ -686,11 +700,13 @@ mtp_prefill:
         bl      mtp_step
         add     x21, x21, #1
         b       1b
-9:      ADR_L   x9, tf_kvonly
+9:      bl      mtn_reset                       // (the passes' notes: once)
+        ADR_L   x9, tf_kvonly
         str     xzr, [x9]
+        ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #48
+        ldp     x29, x30, [sp], #64
         ret
 
 // void mtp_kv_batch(const uint32 *toks x0, uint64 s x1, uint64 g x2): the

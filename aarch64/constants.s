@@ -270,7 +270,24 @@
         .equ NPU_MIN_B,         16              // smaller passes stay on the CPU
         .equ NPU_M_PLE,         9               // PLE's keys and values (npu.s: npu_ple):
         .equ NPU_L_PLE,         MAX_LAYERS      // the matmul, the layer of its block
+        .equ NPU_M_MTE,         10              // the MTP block's entries made in a pass of
+        .equ NPU_M_MTH,         11              // the prompt (mtpn.s, npu.s: npu_mtp): the
+        .equ NPU_M_MTD,         12              // columns of eh_proj for enorm, those for a
+        .equ NPU_M_MTU,         13              // stream's hnorm (HC rows a token), its
+        .equ NPU_M_MTK,         14              // attention mixer's down and up (as 5 and
+        .equ NPU_L_MTP,         (MAX_LAYERS + 1) // 6), the K and V rows of its fused
+                                                // projection; the layer of their block
+        .if     NPU_M_MTU != NPU_M_MTD + 1
+        .error  "q35_mixn: up is the matmul after down"
+        .endif
         .equ NPU_XT,            8               // npux.s: tasks of a core in a job at most
+        .equ MS_BASE, 0                         // mtp_st (mtp.s): the file's mapping, its
+        .equ MS_SIZE, 8                         // size, hnorm and enorm (F32),
+        .equ MS_HNORM, 16                       // eh_proj (an offset from the
+        .equ MS_ENORM, 24                       // model's mapping, as the
+        .equ MS_EH, 32                          // descriptors'), the head mixer
+        .equ MS_FIN, 40                         // (3 such offsets: q4_mix)
+        .equ MS_SZ, 64
         .equ GPU_MIN_HYB,       128             // v6, v7 with --gpu: prompts of less without
                                                 // the GPU (--gpu-min)
         .equ NPU_MIN_HYB,       34              // v6, v7: and prompts of less (--npu-min):

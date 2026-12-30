@@ -43,7 +43,7 @@
         .global qsa_bl, qsa_init, qsa_dec, qsa_pf, qsa_pf_grp, qsa_mask_rows, qsa_st, qsa_ring, qsa_rl
         .global qsa_pf_pre, qsa_pass, qsa_keep, qsa_pk, qsa_sc, qsa_scs, qsa_q
         .global qsa_picks, qsa_union, qsa_pass_item, qsa_ginfo, qsa_gbm, qsa_bw
-        .global qsa_k0, qsa_kn
+        .global qsa_k0, qsa_kn, qsa_pf_blk
 
 // int64 qsa_init(void) -> x0 = 0, or -1: the buffers of QSA (model_init,
 // after the arena, when Q4F_QSA), as offsets first and then one mapping: the
@@ -427,6 +427,45 @@ qsa_pf:
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #80
+        ret
+
+// void qsa_pf_blk(uint64 layer x0, uint64 B x1, uint64 pos0 x2): the keys of
+// the B / QSA_B blocks of a pass of whole blocks (B and pos0 multiples of
+// QSA_B; the tokens' inputs in the rows of buf_bxb) from their raw keys in
+// qsa_kb, not through the layer's ring, which stays as it is: for the MTP
+// block's entries of a pass of the prompt (mtpn.s), which come before those
+// of earlier positions that mtp_prefill makes in order, through the ring.
+// The keys are those qsa_pf leaves for the same raw keys.
+qsa_pf_blk:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        mov     x19, x0
+        mov     x20, x1
+        lsr     x21, x2, #2                     // the first block
+        ADR_L   x9, qsa_pk
+        ldr     x9, [x9, x19, lsl #3]
+        cbz     x9, 9f                          // no indexer
+        ADR_L   x9, g_ctx
+        ldr     x0, [x9, #CTX_DESC7]
+        add     x0, x0, x19, lsl #7
+        mov     x1, x20
+        mov     x2, #0
+        bl      qsa_bmm
+        mov     x22, #0                         // token
+1:      cmp     x22, x20
+        b.hs    9f
+        ADR_L   x9, qsa_kb
+        ldr     x9, [x9]
+        add     x9, x9, x22, lsl #9
+        mov     x0, x19
+        add     x1, x21, x22, lsr #2
+        bl      qsa_pool_at
+        add     x22, x22, #QSA_B
+        b       1b
+9:      ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
         ret
 
 // void qsa_pf_pre(uint64 layer x0, uint64 B x1, uint64 pos0 x2): qsa_pf's
@@ -1083,18 +1122,20 @@ qsa_pick:
 // void qsa_pool(uint64 layer x0, uint64 b x1): the key of block b of the
 // layer from the raw keys in its ring: their mean ((r0 + r1) + r2) + r3
 // times 1/4, RMS-normalized by k_norm, rotated at position QSA_B b.
+// qsa_pool_at: the same from the block's four raw keys at x9 (qsa_pf_blk).
 qsa_pool:
+        ADR_L   x9, qsa_ring
+        ldr     x9, [x9]
+        add     x9, x9, x0, lsl #12
+        and     x10, x1, #1                     // the block's half of the ring
+        add     x9, x9, x10, lsl #11
+qsa_pool_at:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         ADR_L   x19, g_ctx
         mov     x20, x0
         mov     x21, x1
-        ADR_L   x9, qsa_ring
-        ldr     x9, [x9]
-        add     x9, x9, x20, lsl #12
-        and     x10, x21, #1                    // the block's half of the ring
-        add     x9, x9, x10, lsl #11
         ADR_L   x10, qsa_tmp
         fmov    v7.4s, #0.25
         mov     x11, #(QSA_D / 4)

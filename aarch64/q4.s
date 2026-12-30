@@ -1893,7 +1893,8 @@ q4_pf_mix:
 // a pass whose matmuls run on the NPU (q35_mixn): the normalized streams of
 // the B tokens into their rows of buf_bhn (q4_hn_item), no q8b slots; r in
 // rows of buf_bhr rs bytes apart (q4_lo_item); the means (q4_mean_item,
-// q4_meang). Leaf.
+// q4_meang). The streams are the rows of buf_mh from pos0, or those at
+// q4_hsrc when the caller has set it, which is 0 again then. Leaf, x9-x14.
 q4_pf_mix_set:
         ADR_L   x9, g_ctx
         ldr     x10, [x9, #CTX_MMAP_BASE]
@@ -1908,6 +1909,11 @@ q4_pf_mix_set:
         str     x10, [x12, #PP_NOQ]
         str     x5, [x12, #PP_RS]
         ldr     x10, [x9, #CTX_BUF_MH]
+        ADR_L   x13, q4_hsrc                    // (or, once, rows that are not the
+        ldr     x14, [x13]                      // prompt's: the MTP block's streams
+        str     xzr, [x13]                      // of a pass, mtpn.s)
+        cmp     x14, #0
+        csel    x10, x14, x10, ne
         ldr     x11, [x9, #CTX_DIM]
         mul     x11, x11, x2
         add     x10, x10, x11, lsl #4
@@ -2679,6 +2685,8 @@ q4_invp: .quad  q4_inv                          // the pass's q4_inv (flow.s: on
         .balign 8
         .global q4_hy_pend, q4_pf_hy_done, q4_hn4_g, q4pp
 q4_hy_pend: .skip 8                             // the MLP's outputs wait for the next mixer
+        .global q4_hsrc
+q4_hsrc: .skip  8                               // q4_pf_mix_set: the streams' rows, 0: buf_mh's
         .balign 64
 q4_inv: .skip   (NPU_BATCH * HC * 4)            // 1 / rms of the pass's streams (q4_hn4)
         .text

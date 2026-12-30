@@ -164,8 +164,12 @@
         .equ NPU_T_R8,  5                       // its types: Q8_0 rows in the copy of
                                                 // 4-row groups; WT_Q6_0, WT_Q5_0: in
                                                 // 6 or 5 bits (npu_conv_r4)
-        .equ NPU_NK,    10                      // entries of npu_kinds, the last one
-                                                // for PLE (NPU_M_PLE)
+        .equ NPU_NK,    15                      // entries of npu_kinds: a layer's, PLE's
+                                                // (NPU_M_PLE), the MTP block's five
+                                                // (NPU_M_MTE ..)
+        .if     NPU_M_MTK != NPU_NK - 1 || NPU_M_PLE != 9
+        .error  "npu_sizes: the entries after a layer's"
+        .endif
 
         // --defsym NPU_PROF=1: time of each phase of npu_mm_run per matmul and
         // of the steps of the batched pass, printed by npu_prof_print after the
@@ -304,6 +308,7 @@
         .global npa_pass, npa_half, npa_use, npa_head, npa_qk_submit, npa_pv_submit
         .global npa_smax, npa_out, npa_act, npa_wr, npa_head_rows
         .global npu_mem_cap, npu_mem_avail, npu_mem0, npu_nrt, npu_ple
+        .global npu_mtp, npu_mtp_kinds, npu_mtp_conv
         .global npu_late, npu_hang, nap_second, hw_end
         .global npu_alloc, npu_cm, npu_kick, npu_hm, npa_task, npa_cur, npa_smax_item, npa_p_clean
         .global npu_nxb, npu_xj_new, npu_xj_add, npu_xj_go, npu_hgen, npu_hdone, npu_hres
@@ -1036,7 +1041,14 @@ npu_init:
         b.ls    14f
         str     xzr, [x9]
         sub     x1, x1, x10
-14:     ADR_L   x9, npu_nx              // and the experts' (npux.s), or that
+14:     ADR_L   x9, npu_mtp             // the MTP block's too, else its entries
+        ldr     x10, [x9]               // of a prompt stay on the threads
+        add     x1, x1, x10             // (mtp_prefill)
+        cmp     x1, x0
+        b.ls    15f
+        str     xzr, [x9]
+        sub     x1, x1, x10
+15:     ADR_L   x9, npu_nx              // and the experts' (npux.s), or that
         ldr     x10, [x9]               // without places for weights converted
         add     x1, x1, x10             // ahead, or none
         cmp     x1, x0
@@ -1060,6 +1072,9 @@ npu_init:
         cmp     x11, #(NPU_SLOTS * NB_N)
         b.lo    3b
         ADR_L   x10, npu_ple
+        ldr     x10, [x10]
+        sub     x9, x9, x10
+        ADR_L   x10, npu_mtp
         ldr     x10, [x10]
         sub     x9, x9, x10
         ADR_L   x10, npu_nx
@@ -1118,7 +1133,8 @@ npu_init:
         bl      npu_dom_open
         cbnz    x0, .Lni_buf
         cbnz    x24, 31f                // PLE's block, in domain 0 beside the
-        bl      npu_ple_alloc           // buffers of a pass, and the experts'
+        bl      npu_ple_alloc           // buffers of a pass, the MTP block's
+        bl      npu_mtp_alloc           // and the experts'
         bl      npu_nx_alloc
 31:     cmp     x24, #0                 // the domain's layers, by the threads
         csel    x23, x22, x26, eq
@@ -1254,6 +1270,7 @@ npu_init:
 6:      add     x22, x22, #1
         b       2b
 4:      bl      npu_ple_conv            // PLE's rows
+        bl      npu_mtp_conv            // the MTP block's
         ldr     x0, [x19, #CTX_IS_MOE]  // experts: the file's pages that the
         cbz     x0, 44f                 // conversion read out of this process
         ADR_L   x9, g_mm_delta          // again, as after model_init, but
@@ -1336,6 +1353,9 @@ npu_init:
         ADR_L   x9, npu_ple
         ldr     x9, [x9]
         add     x1, x28, x9
+        ADR_L   x9, npu_mtp
+        ldr     x9, [x9]
+        add     x1, x1, x9
         ADR_L   x9, npu_nx
         ldr     x9, [x9]
         add     x1, x1, x9
@@ -1492,6 +1512,9 @@ npu_init:
         bl      nx_bytes                // the experts' block (npux.s)
         ADR_L   x9, npu_nx
         str     x0, [x9]
+        mov     x0, x20                 // the MTP block's matmuls of a pass
+        mov     x1, x22                 // (npu_mtp: the bytes of its block)
+        bl      npu_mtp_kinds
         ldr     x9, [x19, #CTX_Q4F]
         tbz     x9, #1, .Lni_kok        // Q4F_PLE
         add     x0, x20, #(NPU_M_PLE * NK_SZ)
@@ -1538,29 +1561,39 @@ npu_init:
         ret
 
 // void npu_sizes(uint64 B x0, uint64 *io x1): the bytes of the buffers of a
-// pass of B tokens, for the matmuls of a layer (npu_nmm) and PLE's the most:
-// input, outputs, register lists, task table. Leaf.
+// pass of B tokens, for the matmuls of a layer (npu_nmm), PLE's and the MTP
+// block's (HC rows a token in NPU_M_MTH) the most: input, outputs, register
+// lists, task table. Leaf; keeps x0, x1, x7.
 npu_sizes:
         ADR_L   x9, npu_kinds
         mov     x2, #0                  // input bytes
         mov     x3, #0                  // output bytes
         mov     x4, #0                  // tasks
-        ADR_L   x5, npu_nmm
-        ldr     x5, [x5]
-        ADR_L   x10, npu_ple            // (in v7 its entry follows theirs)
+        mov     x17, #0                 // entry
+1:      ADR_L   x10, npu_nmm            // a layer's; of the others PLE's and
+        ldr     x10, [x10]              // the MTP block's with blocks here
+        cmp     x17, x10
+        b.lo    2f
+        cmp     x17, #NPU_M_PLE
+        b.lo    3f
+        ADR_L   x10, npu_ple
+        ADR_L   x11, npu_mtp
+        csel    x10, x10, x11, eq
         ldr     x10, [x10]
-        cmp     x10, #0
-        cinc    x5, x5, ne
-1:      ldp     x10, x11, [x9, #NK_K]   // K, N
+        cbz     x10, 3f
+2:      cmp     x17, #NPU_M_MTH
+        lsl     x8, x0, #2              // (HC = 4)
+        csel    x8, x8, x0, eq          // its rows
+        ldp     x10, x11, [x9, #NK_K]   // K, N
         ldr     x12, [x9, #NK_MT]
         ldr     x13, [x9, #NK_SPLIT]
-        add     x14, x0, x12
+        add     x14, x8, x12
         sub     x14, x14, #1
         udiv    x14, x14, x12           // tiles
         cmp     x14, #4                 // (npu_kind_b may take up to four)
         mov     x15, #4
         csel    x15, x14, x15, hi
-        add     x15, x0, x15, lsl #2    // rows with the padding of the tiles
+        add     x15, x8, x15, lsl #2    // rows with the padding of the tiles
         mul     x16, x15, x10
         lsl     x16, x16, #1
         cmp     x16, x2
@@ -1575,9 +1608,10 @@ npu_sizes:
         add     x16, x16, x16, lsl #1   // three cores (or that share them)
         cmp     x16, x4
         csel    x4, x16, x4, hi
-        add     x9, x9, #NK_SZ
-        subs    x5, x5, #1
-        b.ne    1b
+3:      add     x9, x9, #NK_SZ
+        add     x17, x17, #1
+        cmp     x17, #NPU_NK
+        b.lo    1b
         mov     x10, #(16 * 3 * 4)      // (npu_kind_b: up to 16 parts, four tiles)
         cmp     x4, x10
         csel    x4, x4, x10, hs
@@ -1651,6 +1685,228 @@ npu_ple_alloc:
         str     xzr, [x9]
 3:      ldp     x29, x30, [sp], #16
 9:      ret
+
+// void npu_mtp_kinds(entry *kinds x0, uint64 tile x1): the matmuls of the MTP
+// block's entries of a pass of the prompt (mtpn.s), entries NPU_M_MTE .. of
+// kinds, split for tiles of `tile` tokens, and npu_mtp = the bytes of their
+// block, which no layer has (as PLE's); 0 without them: no MTP block or no
+// drafts asked for (mtn_want), dense rows that are not Q8_0 (mtp_dwt), sizes
+// that do not fit.
+// eh_proj (rows of [enorm ; hnorm_s], K = 2 dim) is two matmuls of K = dim:
+// E, its columns for enorm, once a token, and H, those for hnorm, once a
+// stream (HC rows a token), their sums added by the threads: 5 dim^2 products
+// a token instead of the 8 dim^2 of HC rows of 2 dim. Both have the same
+// split, in whole parts (K = s K'): then the parts of eh_proj cut in 2 s are
+// E's and after them H's, and one conversion makes both (npu_mtp_conv).
+// D and U are the attention mixer's down and inject and its up, as a layer's
+// 5 and 6; K the K and V rows of the fused projection (the rows after Q's).
+npu_mtp_kinds:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        ADR_L   x19, g_ctx
+        mov     x20, x0
+        mov     x22, x1
+        ADR_L   x9, npu_mtp
+        str     xzr, [x9]
+        ADR_L   x9, mtn_want
+        ldr     x9, [x9]
+        ADR_L   x10, mtp_on
+        ldr     x10, [x10]
+        cmp     x9, #0
+        ccmp    x10, #0, #4, ne
+        b.eq    9f
+        ADR_L   x9, mtp_dwt             // the copy's rows in 6 or 5 bits: their
+        ldr     x9, [x9]                // entries on the threads
+        ldr     x10, [x19, #CTX_IS_Q4]
+        cmp     x9, #0
+        ccmp    x10, #0, #4, eq
+        b.eq    9f
+        ldr     x9, [x19, #CTX_DIM]     // npu_conv_r4: K a multiple of 64; the K
+        ldr     x10, [x19, #CTX_HC_LR]  // and V rows begin with a group of 16
+        orr     x9, x9, x10
+        tst     x9, #63
+        b.ne    9f
+        ldr     x9, [x19, #CTX_Q_DIM]
+        tst     x9, #15
+        b.ne    9f
+        add     x0, x20, #(NPU_M_MTE * NK_SZ)
+        ldr     x1, [x19, #CTX_DIM]
+        mov     x2, x1
+        mov     x3, #0
+        mov     x4, x22
+        bl      npu_kind
+        mov     x21, x0
+        ldr     x9, [x20, #(NPU_M_MTE * NK_SZ + NK_KP)]
+        ldr     x10, [x20, #(NPU_M_MTE * NK_SZ + NK_KL)]
+        cmp     x9, x10                 // whole parts
+        cinc    x21, x21, ne
+        add     x9, x20, #(NPU_M_MTE * NK_SZ)
+        add     x10, x20, #(NPU_M_MTH * NK_SZ)
+        mov     x11, #NK_SZ
+1:      ldp     q0, q1, [x9], #32
+        stp     q0, q1, [x10], #32
+        subs    x11, x11, #32
+        b.ne    1b
+        add     x0, x20, #(NPU_M_MTD * NK_SZ)
+        ldr     x1, [x19, #CTX_DIM]
+        lsl     x1, x1, #2              // HC dim (HC = 4)
+        ldr     x2, [x19, #CTX_HC_LR]
+        add     x2, x2, #(HC + 31)
+        and     x2, x2, #~31
+        mov     x3, #0
+        mov     x4, x22
+        bl      npu_kind
+        orr     x21, x21, x0
+        ldr     x9, [x19, #CTX_HC_LR]   // the rows of down and inject
+        add     x9, x9, #HC
+        str     x9, [x20, #(NPU_M_MTD * NK_SZ + NK_NR)]
+        add     x0, x20, #(NPU_M_MTU * NK_SZ)
+        ldr     x1, [x19, #CTX_HC_LR]
+        ldr     x2, [x19, #CTX_DIM]
+        lsl     x2, x2, #2
+        mov     x3, #0
+        mov     x4, x22
+        bl      npu_kind
+        orr     x21, x21, x0
+        add     x0, x20, #(NPU_M_MTK * NK_SZ)
+        ldr     x1, [x19, #CTX_DIM]
+        ldr     x2, [x19, #CTX_KV_DIM]
+        lsl     x2, x2, #1
+        mov     x3, #0
+        mov     x4, x22
+        bl      npu_kind
+        orr     x21, x21, x0
+        cbnz    x21, 9f
+        mov     x9, #0                  // their places in the block, one after
+        add     x10, x20, #(NPU_M_MTE * NK_SZ) // the other
+        mov     x11, #(NPU_M_MTK - NPU_M_MTE + 1)
+2:      str     x9, [x10, #NK_KOFF]
+        ldp     x12, x13, [x10, #NK_K]
+        mul     x12, x12, x13
+        add     x9, x9, x12, lsl #1
+        add     x10, x10, #NK_SZ
+        subs    x11, x11, #1
+        b.ne    2b
+        ADR_L   x10, npu_mtp
+        str     x9, [x10]
+9:      ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void npu_mtp_alloc(void): the MTP block's weights (npu_mtp bytes) as PLE's:
+// in IOMMU domain 0, the current one; without the block npu_mtp = 0
+npu_mtp_alloc:
+        ADR_L   x9, npu_mtp
+        ldr     x0, [x9]
+        cbz     x0, 9f
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x2, npu_wbufs + (NPU_L_MTP * NB_SZ)
+        ADR_L   x9, npu_heap_fd
+        ldr     x9, [x9]
+        tbnz    x9, #63, 1f
+        mov     x1, x2
+        bl      npu_heap_alloc
+        b       2f
+1:      mov     x1, #NPU_MEM_PAGES
+        mov     x3, #0
+        bl      npu_alloc
+2:      cbz     x0, 3f
+        ADR_L   x9, npu_mtp
+        str     xzr, [x9]
+3:      ldp     x29, x30, [sp], #16
+9:      ret
+
+// void npu_mtp_conv(void): the rows of the MTP block's matmuls into that
+// block in fp16, by the pool, from the groups of 4 rows of the MTP file's
+// repacked copy (mtp_repack; Q8_0: npu_conv_r4): eh_proj as one matmul of
+// K = 2 dim whose first parts are E's and the others H's (npu_mtp_kinds), the
+// attention mixer's down and inject and its up, the K and V rows of the fused
+// projection
+npu_mtp_conv:
+        ADR_L   x9, npu_mtp
+        ldr     x9, [x9]
+        cbnz    x9, 1f
+        ret
+1:      stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        ADR_L   x19, g_ctx
+        ADR_L   x20, npu_kinds
+        ldr     x21, [x19, #CTX_MMAP_BASE] // an entry plus this: its rows in
+        ADR_L   x9, g_mm_delta          // the copy
+        ldr     x9, [x9]
+        add     x21, x21, x9
+        ldr     x22, [x19, #CTX_N_LAYERS]
+        ADR_L   x9, mtp_st
+        ldr     x0, [x9, #MS_EH]
+        add     x0, x0, x21
+        add     x1, x20, #(NPU_M_MTE * NK_SZ)
+        ldr     x2, [x19, #CTX_DIM]
+        lsl     x2, x2, #1
+        bl      2f
+        ldr     x9, [x19, #CTX_DESC7]
+        add     x9, x9, x22, lsl #7
+        ldr     x0, [x9, #D7_ADI]
+        add     x0, x0, x21
+        add     x1, x20, #(NPU_M_MTD * NK_SZ)
+        ldr     x2, [x1, #NK_K]
+        bl      2f
+        ldr     x9, [x19, #CTX_DESC7]
+        add     x9, x9, x22, lsl #7
+        ldr     x0, [x9, #D7_AUP]
+        add     x0, x0, x21
+        add     x1, x20, #(NPU_M_MTU * NK_SZ)
+        ldr     x2, [x1, #NK_K]
+        bl      2f
+        ldr     x0, [x19, #CTX_DIM]     // K's and V's rows: after those of Q
+        mov     w1, #0
+        bl      moe_rowbytes
+        ldr     x9, [x19, #CTX_Q_DIM]
+        mul     x0, x0, x9
+        ldr     x9, [x19, #CTX_LAYER_STRIDE]
+        ldr     x10, [x19, #CTX_LAYERS_PTR]
+        madd    x9, x22, x9, x10
+        ldr     x9, [x9, #D_PROJ]
+        add     x0, x0, x9
+        add     x0, x0, x21
+        add     x1, x20, #(NPU_M_MTK * NK_SZ)
+        ldr     x2, [x1, #NK_K]
+        bl      2f
+        mov     x0, #2
+        ADR_L   x1, msg_npu_mtp1
+        bl      write_cstr
+        ADR_L   x9, npu_mtp
+        ldr     x1, [x9]
+        lsr     x1, x1, #20
+        mov     x0, #2
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_npu_mtp2
+        bl      write_cstr
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+2:      ADR_L   x11, npu_cv             // rows x0 of K x2 values, the matmul x1:
+        stp     x0, x2, [x11]           // its N rows at its place, in parts of
+        ADR_L   x14, npu_wbufs + (NPU_L_MTP * NB_SZ) // its K'
+        ldr     x14, [x14, #NB_PTR]
+        ldr     x12, [x1, #NK_KOFF]
+        add     x14, x14, x12
+        ldr     x13, [x1, #NK_N]
+        stp     x14, x13, [x11, #16]
+        ldr     x12, [x1, #NK_KP]
+        mov     x10, #NPU_T_R8
+        stp     x12, x10, [x11, #32]
+        ldr     x12, [x1, #NK_KL]
+        ldr     x10, [x1, #NK_NR]
+        stp     x12, x10, [x11, #48]
+        str     xzr, [x11, #64]
+        ADR_L   x0, npu_conv_gitem
+        lsr     x1, x13, #4
+        b       tp_for
 
 // void npu_nx_alloc(void): the block of npux.s (npu_nx bytes) as PLE's, and the
 // register lists and the task table of its jobs; without them npu_nx = 0
@@ -1812,10 +2068,12 @@ npu_release:
         b       5b
 4:      ADR_L   x19, npu_ple
         str     xzr, [x19]
+        ADR_L   x19, npu_mtp
+        str     xzr, [x19]
         mov     x0, #0
         bl      nx_init
         ADR_L   x19, npu_bufs           // npu_wbufs follows it
-        mov     x20, #(NPU_MAX_DOM * NPU_SLOTS * NB_N + MAX_LAYERS + 1 + 3)
+        mov     x20, #(NPU_MAX_DOM * NPU_SLOTS * NB_N + MAX_LAYERS + 2 + 3)
 1:      ldr     x0, [x19, #NB_PTR]
         cbz     x0, 2f
         ldr     x1, [x19, #NB_SIZE]
@@ -2816,12 +3074,12 @@ npu_ring_close:
 // and the list of the layer after it open, when that one is of the ring (the
 // block of the layer before is free now); after the last layer, with --serve,
 // the ring's first one, for the next prompt, when it is not in the last one's
-// block. Nothing for PLE's matmul.
+// block. Nothing for PLE's matmul and the MTP block's.
 npu_ring_ready:
         ADR_L   x9, npu_ring
         ldr     x9, [x9]
         cmp     x0, #NPU_L_PLE
-        ccmp    x9, #0, #4, ne
+        ccmp    x9, #0, #4, lo
         b.ne    1f
         ret
 1:      stp     x29, x30, [sp, #-48]!
@@ -5401,6 +5659,8 @@ msg_npu_ms:  .asciz " ms\n"
 msg_npu_r1:  .asciz "[asm-llm] npu    : layers with their own fp16 weights "
 msg_npu_r2:  .asciz ", taking turns in two buffers (converted for each prompt) "
 msg_npu_r3:  .asciz "; pinned "
+msg_npu_mtp1: .asciz "[asm-llm] npu    : the MTP block's entries of a prompt in its passes, "
+msg_npu_mtp2: .asciz " MiB of fp16 weights\n"
 msg_npu_r4:  .asciz " MiB\n"
 msg_npu_off: .asciz "[asm-llm] npu    : off ("
 msg_npu_why1: .asciz "no rknpu device)\n"
@@ -5436,8 +5696,9 @@ npu_heap_fd: .quad -1                   // the system dma-heap while npu_init ru
         .balign 64
 npu_bufs:  .skip NPU_MAX_DOM * NPU_SLOTS * NB_DSZ // the buffers of a pass, per domain
                                         // and slot
-npu_wbufs: .skip (MAX_LAYERS + 1) * NB_SZ // weights, one buffer per layer, and PLE's
-                                        // (follows npu_bufs: npu_release)
+npu_wbufs: .skip (MAX_LAYERS + 2) * NB_SZ // weights, one buffer per layer, PLE's and
+                                        // the MTP block's (follows npu_bufs:
+                                        // npu_release)
 npu_nxb:   .skip 3 * NB_SZ                 // npux.s: its block, its jobs' register
                                         // lists, their task table (follows it)
         .balign 8
@@ -5449,7 +5710,8 @@ npu_nmm:   .skip 8                      // matmuls of a layer there: 4, 2 with e
                                         // 9 in v7 (4 not in the block: 0's place)
 npu_io:    .skip NPU_SLOTS * NB_N * 8   // sizes of the buffers of slot 0, 1 .. (as NB_IN ..)
 npu_ndom:  .skip 8                      // domains in use
-npu_ldom:  .skip MAX_LAYERS + 1         // domain of each layer, 0 of PLE's block
+npu_ldom:  .skip MAX_LAYERS + 2         // domain of each layer, 0 of PLE's block
+                                        // and of the MTP block's
 npu_wa_list: .skip MAX_LAYERS           // layers without weight buffers yet
         .balign 8
 npu_wa:    .skip 16                     // npu_walloc_item: domain, bytes
@@ -5480,6 +5742,7 @@ npu_nx:    .skip 8                      // bytes of npux.s's block (0: none)
 npu_xn:    .skip 24                     // its job's tasks on each core
 npu_xsub:  .skip 112                    // the job's struct rknpu_submit
 npu_ple:   .skip 8                      // bytes of PLE's weights here (0: on the CPU)
+npu_mtp:   .skip 8                      // of the MTP block's (0: its entries on the CPU)
 npu_zrow:  .skip NPU_ZROW               // zeros: the rows past a matmul's in the file
 npu_mem_cap: .skip 8                    // --npu-mem: MiB + 1 (0: none)
 npu_mem0: .skip 8                       // MemAvailable at the start (main.s)
