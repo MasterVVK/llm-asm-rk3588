@@ -1,0 +1,132 @@
+# What holds the reading of a prompt and the answer of Qwen4-35B-A3B on the board, and what was
+# measured and not taken. 30 and 31 December 2026. CM3588 Plus (RK3588, 32 GB), kernel 6.1.118, rknpu
+# 0.9.8, default governors; the only clock set by hand was the GPU's lowest one (1000 MHz) for the
+# probe of section 5. Sections 1 to 4: the engine of the commit before this file with the keys of the
+# README's server section (6-bit overlay, drafts, --kv f16, --gpu-direct, --wave auto, -t 4), a
+# request begun with the SoC's sensor at 66 C or below; where another build or the running server was
+# measured, that is said. The trials of sections 3 and 5 to 7 had their rule written down before the
+# run.
+#
+# 1. Who reads a text of 2,100 tokens (seconds, after a warm-up):
+#      the NPU, the GPU and four A76     12.10   11.94
+#      without the GPU                   14.74   14.87
+#      the threads alone                 48.84
+#    A record of the running server while it read a text of 2,001 tokens twice (13.10 and 13.24 s; a
+#    look at the memory and the GPU each 12 ms, at the NPU each 51 ms), the two readings:
+#      the NPU's three cores busy             28.1 33.5 32.8%    28.0 33.3 32.7%
+#      the GPU busy                           72.5%              74.7%
+#      the memory's load (devfreq dmc)        44.0               44.5
+#        above 70 in                          4.1% of the looks  6.5%
+#        above 80 in                          1.4%               2.6%
+#        with the GPU busy above 80%          39.0               40.1
+#        with the GPU busy below 50%          50.2               49.4
+#    Over a whole request, a prompt of 61 tokens and an answer of 256, the memory's load is 54.4
+#    (5th to 95th percentile: 47 to 59). The load is devfreq's own figure at the clock of the moment: it goes
+#    above 100 at times and is not a share of what the memory can carry.
+#
+# 2. What the four A76 do while a text is read (a sampler of the cores' counters, a sample each
+#    2,400,000 cycles; 570,046 samples in the series, none lost; with it the readings took +0.13%
+#    and the answers -0.53%). The cycles of the four cores over the time and their clocks (two at
+#    2304 MHz, two at 2352): 85% (2,100 tokens), 85% (two documents, each in four parts). Instructions a cycle 0.92-0.98; cycles with
+#    the back end stalled (the counter does not say by what) 68-70%. Three loops, share of the A76's
+#    samples and medians over the samples that lie wholly in the loop:
+#                    2,100 tokens                    documents of 6,409 tokens
+#      q4_meang      16.8%   0.37 instr. a cycle     14.0%   0.40   87% stalled
+#      q4_hn4        13.6%   0.16                    10.9%   0.19   92%
+#      npu_gather4    4.3%   0.06                     3.5%   0.06   96%
+#    These are the means and the norms of the four streams and the copy out of the NPU's buffers:
+#    34.7% and 28.4% of the A76's samples. Other code runs at 2.0-2.5 instructions a cycle in the
+#    same seconds (gn_sm8 2.52, bf16_rows 1.95-2.07). One and the same kernel, matmul_q4k_4x4_x1:
+#    1.28 instructions a cycle in an answer, 0.47-0.48 in a reading.
+#
+# 3. Three things tried on the reading, none taken:
+#    a. Prefetches in q4_hn4, q4_meang and npu_gather4 (a build of its own, the logits as known):
+#       2,100 tokens 12.39 s instead of 12.02 (means of two, +3.0%), a document 43.27 instead of
+#       42.87 (+0.9%), all readings +1.7%, an answer of 256 tokens 15.93 s instead of 15.58 (+2.2%).
+#       Instructions a cycle in the three: 0.17 -> 0.17, 0.37 -> 0.38, 0.06 -> 0.07.
+#    b. The same three without the GPU: 0.24, 0.33 and 0.04 instead of 0.17, 0.37 and 0.06.
+#    c. Fewer threads, no GPU (the engine wants four A76 for it): -t 4 14.62 / 14.65 s, -t 3 32.87 /
+#       33.01, -t 2 45.41 / 45.29. (With fewer threads the engine also gives the cores a part of the
+#       attention, so this is not the price of one core alone.) On two cores q4_hn4 runs at 0.28
+#       instructions a cycle instead of 0.24, q4_meang at 0.54 instead of 0.35.
+#    Our reading of sections 1 to 3: the four big cores hold the chain. They make the NPU's input
+#    and take its output apart at the speed at which the streams' rows come from memory, and the
+#    NPU and the GPU wait for them.
+#
+# 4. An answer (two answers of 256 tokens after a document of 6,409, 15.68 and 15.90 s, 90 passes
+#    each; the sampler of section 2):
+#      the cycles of the four A76 over the time and their clocks: 94%
+#      instructions a cycle 1.45; cycles with the back end stalled 58%
+#      misses of the last cache on a load: 0.0324 a cycle; at 64 bytes a miss 576 GB, 18.2 GB/s over
+#      the whole answer, 3.20 GB a pass (an estimate: what the prefetcher brought is not counted).
+#      Four A76 that only read get 23.9-24.6 GB/s (the probe of section 5).
+#      by work, share of the A76's samples: dense projections 36.7%, experts 35.4%, attention 6.8%,
+#      DeltaNet 6.0%, the head 2.5%, the streams' mixers 1.9%; the pool's own loop 1.6%.
+#    The price of a pass (30 December, an earlier build with the same keys: 72 answers of 256 tokens
+#    to chat questions of 1,350 to 1,654 tokens; 7,268 passes, 13,040 drafts, 85.1% of them right;
+#    2.79 rows and 2.53 tokens a pass). Milliseconds a pass, means: the passes 150.4, the heads 3.1,
+#    the draft block 10.8. Least squares over the 72 answers, no constant:
+#      the passes        84.7 a pass and 23.5 a row     (errors 3.0 and 1.1)
+#      the draft block    5.6 a pass and  2.9 a draft   (0.2 and 0.1)
+#
+# 5. The GPU beside the A76 on one matrix (a probe in C outside the repository). The matrix: 25.2
+#    million weights of 6 bits, 20.4 MB. The cores and the GPU only read it (XOR of what they read):
+#    an upper bound of what a kernel could do. The GPU takes a share of the bytes, in whole 64 KiB,
+#    by one of two kernels (g: a work-group reads 64 KiB in address order; h: the items of the whole
+#    dispatch interleaved); its lowest clock held at 1000 MHz. Time against four A76 alone (893 us
+#    = 22.8 GB/s, spread 2.0%):
+#      a fifth on the GPU, four A76      0.997 (h)   1.043 (g)
+#      30%                               1.05-1.09
+#      a half                            1.09-1.25
+#      the GPU alone                     1.44 (h, 15.8 GB/s)   1.75 (g, 13.0 GB/s)
+#      three A76 alone                   0.999
+#      two A76 alone                     1.156; with the GPU 1.13-1.50
+#    The sum never passed 22.9 GB/s. Four of the cases three times more, the memory at 2400 MHz from
+#    the start of every line, against 844 us: 70% on the GPU (g) 1.48-1.52; 60% (h) 1.19; with two
+#    A76, 40% (g) 1.24-1.25 and 50% (g) 1.26-1.27. At 2 million weights the GPU's dispatch alone
+#    takes 120-123 us, and the cores read the whole matrix in 72 us. Not taken.
+#
+# 6. Exact sums of 4-bit weights on the NPU (a probe in C outside the repository). A matrix of N rows
+#    and K inputs is cut into K/32 blocks, the size of Q4_K's sub-blocks with a scale of their own. A
+#    block is one task: its 32 inputs as rows of 4 bits (four rows a token: the signed digits of a
+#    16-bit input), the rows' codes as int4 weights, int16 sums, which 32 products of two 4-bit
+#    numbers cannot overflow. The threads then multiply each sum by its block's scale and add.
+#    The int16 sums are exact: 0 wrong of 768, 6,144, 262,144, 2,097,152 and 524,288 in five
+#    matrices, in both checks. 150 repetitions a case, medians, microseconds. R = four A76 reading
+#    the same weights as Q4_K. The scales' step was measured twice: with the sums read straight from
+#    the NPU's memory, which the probe maps as the driver does by default, without the cache, and
+#    from a copy in ordinary memory. 192 tasks: three matrices of 64 blocks in one job.
+#      rows blocks tokens tasks |  NPU   a task | the scales, sums from: the NPU's memory, a copy |    R  |   A/R   B/R
+#       512   64    1     64    |  298.7   4.7  |                         126.6           10.2    |  81.7 |  5.21  3.66
+#      1024   64    1     64    |  544.9   8.5  |                         268.1           24.8    | 157.8 |  5.15  3.45
+#      1024   64    1    192    |  719.9   3.7  |                         433.1           89.8    | 204.2 |  5.65  3.53
+#      2048   64    1     64    |  477.8   7.5  |                         289.1           46.7    | 138.3 |  5.55  3.45
+#      2048   64    1    192    | 1367.1   7.1  |                         876.2          215.8    | 414.5 |  5.41  3.30
+#      4096   64    1     64    |  836.8  13.1  |                         580.4          105.3    | 276.5 |  5.13  3.03
+#      2048   16    1     16    |  136.8   8.5  |                          72.6            8.8    |  35.6 |  5.88  3.84
+#      1024   64    4     64    |  205.6   3.2  |                         567.6           69.1    |  53.4 | 14.48  3.85
+#      1024   64    4    192    |  513.1   2.7  |                        1937.0          350.0    | 179.4 | 13.66  2.86
+#      2048   64    4     64    |  351.8   5.5  |                        1301.8          190.8    | 121.9 | 13.57  2.89
+#      2048   64    4    192    |  921.4   4.8  |                        3913.1          726.6    | 359.6 | 13.44  2.56
+#      4096   64    4     64    |  602.3   9.4  |                        2689.0          433.7    | 239.8 | 13.73  2.51
+#    A = the NPU's job and then the scales with the sums from its memory; B = the longer of the job
+#    and the scales with the sums from a copy (as if the threads never waited). The NPU at 1000 MHz
+#    in every line. The memory's clock went as its governor set it: 534 MHz in the first two lines,
+#    1320 in the next five, 2400 in the eighth, 1968 in the last four; both sides of a line's ratios
+#    were measured one after the other. Rule: taken up if A <= 0.8 R or B <= 0.5 R in a case; closed
+#    if B > R in all. Closed.
+#
+# 7. A deeper draft block without new weights: the block's layer run twice, its entries stored once.
+#    Three trainings on a GPU elsewhere, alike but for that: one pass over 563 of the model's own
+#    answers (392,000 tokens). 78 answers held out (48,074 tokens), thresholds chosen on one half,
+#    read on the other. Share of right first, second and third drafts given the ones before, and
+#    milliseconds a token, calculated: 89.5 a pass, 22.3 a row and 2.8 a draft (an earlier fit of
+#    section 4's answers), each further run of the layer counted as a draft's 2.8:
+#      the block as it is                      .8222 .6410 .4978    63.56
+#      twice from the second draft on          .8226 .6386 .4953    65.34   +2.8%
+#      twice at every draft                    .8199 .6370 .4944    66.52   +4.7%
+#    Not taken: the further drafts are no more often right. The thresholds of the block that the
+#    server uses (0.4 for the first draft, 0.65 for the others), by the same price over the same
+#    held-out answers: the best of a grid of 192 on the one half (0.3 for the first draft, 0.4 for
+#    the second, 0.5 for the third) gives 63.39 ms a token instead of 63.67 on the other (-0.4%),
+#    with 3.07 rows a pass instead of 2.74. Left as they are.

@@ -1024,6 +1024,24 @@ On the board, 24 chat questions of 1,350 to 1,654 tokens with answers of 256 tok
 
 The words and the logits were the same in all 24. The drafts were a little different: the answers took 2,426 passes instead of 2,417. Documents that are read in parts gain more, since every part of them waited for its entries: two of them, measured once each, took 19.0 s to the answer's first token instead of 20.3 (2,836 tokens) and 44.9 s instead of 48.4 (6,409 tokens). There the table's rows were asked for ahead both times; that alone had taken 4% and 5% off the parts from the second on in an earlier measurement of the same two documents (§23).
 
+## Where the time goes, and what was measured and not taken
+
+With the keys of the server (6-bit overlay, drafts, `--kv f16`, `--gpu-direct`, `--wave auto`) a text of 2,100 tokens is read in 12.0 s, and an answer of 256 tokens after a long document comes at 16.2 tokens a second. The measurements of this section asked what holds the two (`results/limits.txt`). None of them changed the engine: they are here so that nobody has to make them again.
+
+**Reading.** The same 2,100 tokens take 14.8 s without the GPU and 48.8 s on the threads alone, so the NPU and the GPU make the reading four times as fast. Yet while the server reads a text of this size, the NPU's three cores are busy 28, 33 and 33% of the time and the GPU 72–75%. The four A76 are running 85% of the time, but at 0.92–0.98 instructions a cycle, and in 68–70% of the cycles their back end is stalled. Three loops that carry the four streams to the NPU and back (`q4_meang`, `q4_hn4`, `npu_gather4`) take 35% of their time at 0.37, 0.16 and 0.06 instructions a cycle (28% in a long document). Three ways out were measured:
+
+- prefetches in these loops: all readings 1.7% slower, the loops at nearly the same instructions a cycle;
+- the same loops without the GPU: 0.33, 0.24 and 0.04 instructions a cycle instead of 0.37, 0.17 and 0.06, while the whole reading is 23% slower;
+- fewer threads, to leave two cores for other work (all three without the GPU): 32.9 s on three and 45.4 s on two instead of 14.6 s on four.
+
+We read this as the big cores holding the chain: they make the NPU's input and take its output apart at the speed at which the streams' rows come from memory, and the NPU and the GPU wait for them.
+
+**An answer.** A pass costs 84.7 ms and 23.5 ms a row, with 2.79 rows and 2.53 tokens a pass. Only the A76 work in it: they are running 94% of the time, their back end is stalled in 58% of the cycles, and by the count of their cache misses they bring 18.2 GB a second from memory, where four A76 that do nothing but read get 23.9–24.6. Two ways to give the NPU and the GPU work in it were measured, and one to need fewer passes:
+
+- **The GPU beside the A76 on one matrix** (a probe that only reads a matrix of 6-bit weights). With a fifth of the bytes on the GPU the matrix takes 0.997 of the time of four A76 alone at best, with 30% it takes 1.05–1.09, and the GPU alone needs 1.44–1.75 of it. Three A76 alone are as fast as four (0.999), and what the cores and the GPU read together never passed 22.9 GB a second.
+- **Exact sums of 4-bit weights on the NPU.** A sub-block of Q4_K has 32 weights and a scale of its own, so a matrix was cut into tasks of 32 inputs, whose int16 sums the threads then multiply by the scales. The sums are exact, all 2.9 million of them. But the tasks of a matrix alone take 2.5 to 3.9 times as long as the four A76 need to read the same weights, and the whole takes 5 to 14 times as long when the threads read the sums straight from the NPU's memory, which the probe maps without the cache.
+- **A deeper draft block.** The block's layer was run twice from the second draft on, and trained so. The second and third drafts are no more often right (64.1% and 49.8% before, 63.9% and 49.5% after), and by an earlier fit of the price of a pass the second run adds 2.8% to the time a token. The drafts' thresholds were swept over the same price: the best of a grid of 192 gains 0.4%.
+
 ## Build and run
 
 ```bash
