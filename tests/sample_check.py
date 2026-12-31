@@ -4,7 +4,7 @@ tokens that `asm-llm --serve` draws (aarch64/sample.s) against the same rules wr
 
 1. One token after a prompt, by many settings and seeds: from the prompt's logits (--dump-logits) these rules must
    choose the same token.
-   (Round 6) Also said without the rules' model: no token has more than top-k - 1 logits above it, and with temperature 0
+   Also said without the rules' model: no token has more than top-k - 1 logits above it, and with temperature 0
    or a top-p that leaves one token it is the largest logit, whatever the other settings. The model must be one whose
    logits are near each other (tests/tiny_model.py --hot 0): the line "the lowest place drawn" shows whether it is.
 2. An answer with penalties, token by token: the logits of each step come from a prompt that holds the answer so far.
