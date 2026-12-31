@@ -305,7 +305,7 @@ talk_pick:
         ccmp    x0, x10, #0, lo
         b.lo    2f
         ldr     x9, [x26, #TK_USED]             // of two the one used last
-        add     x9, x9, x0, lsl #24
+        add     x9, x9, x0, lsl #40
         cmp     x9, x17
         csel    x16, x26, x16, hi
         csel    x17, x9, x17, hi
@@ -339,7 +339,7 @@ talk_pick:
         mov     x21, #0
         b       5f
 12:     cbz     x26, 5f
-        lsr     x0, x17, #24                    // (its tokens in common)
+        lsr     x0, x17, #40                    // (its tokens in common)
         TK_STATES                               // from a state of its own, when that
         cmp     x10, x20                        // is as far on
         csel    x19, x26, x19, eq
