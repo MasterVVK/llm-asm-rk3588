@@ -1,0 +1,121 @@
+# What the read rate of the four A76 follows, and a trial of the dense rows in 5 bits. 1 January
+# 2027, CM3588 Plus (RK3588, 32 GB, four LPDDR5 channels of 16 bits), kernel 6.1.118, rknpu 0.9.8,
+# default governors, the server stopped. Sections 1 to 4: probes in C outside the repository that
+# only read memory. Their A76 readers are threads on cpu4..cpu7 that claim chunks of 32 KiB of a
+# buffer of 768 MiB from a shared counter and load them (LDR Q, a prefetch 1 KiB ahead), as the
+# engine's pool reads its weights; the NPU reader is fp16 products of 16 tokens on its three cores,
+# bound by the weights they stream. GB/s, each line measured over 0.6 s (sections 1 and 2) or 1.5 s
+# (3 and 4). The A76 stayed at 2304 MHz in every line and the SoC's sensor at 63 C or below. The
+# rule of each trial was written down before its run. No clock was raised: the two limits of
+# sections 1 and 2 were lowered for a few seconds and put back.
+#
+# 1. The memory's clock. The upper limit of its devfreq (dmc) lowered from 2400 to 1968 MHz for the
+#    lines B, which are measured between the lines A and C at 2400:
+#                               A 2400            B 1968            C 2400        B / A,C
+#      four A76                 22.65  22.92      19.45  19.60      22.65  22.63  0.860
+#      three                    22.43             19.71                           0.879
+#      two                      19.54             17.45             19.54         0.893
+#      one                      17.49             15.57                           0.890
+#      the NPU                  30.95             26.51             31.23         0.853
+#      two A76 and the NPU      7.54 + 25.58      5.88 + 21.33                    0.822
+#      the memory's own load,
+#        four A76               60-61%            63-64%
+#    The clocks' ratio is 0.82. Rule: the A76 do not follow the memory's clock if B / A,C >= 0.95,
+#    they follow it if <= 0.88. They follow it.
+#
+# 2. The clock of what the two clusters share. The kernel gives the cores' common block (the DSU:
+#    their L3 and their port to the memory) the clock of the A55 cluster's policy, whatever the A76
+#    run at: scmi_clk_dsu read 1,800,000,000 before, 1,416,000,000 with the upper limit of that
+#    policy lowered from 1800 to 1416 MHz, and 1,800,000,000 after (sclk_dsu 1188 MHz and aclkm_dsu
+#    594 MHz did not move). The A55 idle at 1800 MHz by themselves, so nothing has to hold them
+#    there (one line with a thread spinning on an A55: 22.41, without it: 22.29). The memory at
+#    2400 MHz in every line:
+#                               A 1800            B 1416            C 1800        B / A,C
+#      four A76                 22.41  22.62      20.12  20.17      22.75  22.75  0.890
+#      two                      19.41             17.16             19.54         0.881
+#      the memory's own load,
+#        four A76               60%               54%
+#    The clocks' ratio is 0.787. Rule as in section 1; by it the cores follow this clock in part.
+#
+#    Read together: what four A76 read is not a ceiling of one port that a faster memory could not
+#    lift, nor a ceiling of the memory alone. It follows the time of one trip from a core through
+#    the common block to the memory and back, to which both clocks add: as a fit through these two
+#    points, the rate goes with the memory's clock to the power 0.76 and with the common block's to
+#    the power 0.49. Lowering the small cores' clock to cool the board would cost the big ones 11%
+#    of their reading. A memory clock above 2400 MHz was not tried; from the fit a step to 2736
+#    would be worth about 10% of the reading.
+#
+# 3. Where the buffer's pages lie. The same readers on a buffer as the system gives it (d), with
+#    4 KiB pages asked for (s) and with 2 MiB pages asked for (h), and the same after the probe had
+#    taken 8 or 16 GiB of other memory, so that the buffer got other pages. For each buffer its
+#    share in 2 MiB pages (/proc/kpageflags), how much of it is contiguous in physical memory and
+#    in which GiB of it the pages lie (/proc/self/pagemap). Two runs, 40 minutes apart:
+#                                          2 MiB   contiguous   lies in GiB    four A76       one
+#      d                                    0%       19%  16%    9 to 31       22.42  22.57   17.37  17.50
+#      s                                    0%       19%  16%    9 to 31       22.65  22.48   17.43  17.44
+#      h                                  100%       99%         4 to 31       24.76  24.89   19.68  19.64
+#      s, 8 GiB held                        0%       99%        24-25  10-11   24.65  24.97   19.08  18.90
+#      h, 8 GiB held                      100%       99%        24-25  10-11   25.12  24.87   19.58  19.46
+#      s, 16 GiB held                       0%       99%        13-14  19-20   24.74  25.09   19.26  18.71
+#      h, 16 GiB held                     100%       99%        13-14  19-20   25.29  24.91   19.56  19.60
+#      d, 16 GiB held                       0%       99%        13-14  19-20   25.17  24.72   18.92  18.70
+#    The first run missed a check of its own rule (its first line differed by 2.6% from a line of
+#    the older probe measured beside it, where 2% were allowed), so it counts as an observation and
+#    the second run decides. Rule of the second: confirmed if every line of 4 KiB pages that is
+#    contiguous reads 24.3 or more, every scattered one 23.4 or less, and the means differ by 1.05
+#    or more. 24.93 against 22.52, a ratio of 1.107: confirmed.
+#    So four A76 read 10% less from 4 KiB pages that are scattered over physical memory than from
+#    the same pages lying in a row; 2 MiB pages read like 4 KiB pages in a row (one core: 3% more);
+#    and it makes no difference in which GiB of the memory the buffer lies. The memory's own load
+#    is 59-60% on a scattered buffer and 65-67% on a contiguous one. The probes of sections 1 and 2
+#    ran on a scattered buffer: their ratios stand, their rates are those of such a buffer. This is
+#    also why a figure of 25.2 GB/s of an older run of the probe and 22.7 of later ones did not
+#    agree: nothing on the board had changed but the buffer's pages.
+#
+# 4. Four readers, four regions. The four channels of the memory are interleaved: one channel
+#    carries 9.6 GB/s at most, and one core alone reads 17.4-19.7. Whether it helps when every
+#    core reads a region of its own, and when these regions lie far apart, was asked so: a quarter
+#    of the buffer a reader, the quarters in one buffer (n) or in four buffers with 3 GiB of other
+#    memory taken between them (f); for comparison the readers on the shared counter (h):
+#                                   2 MiB pages                    4 KiB pages
+#      the shared counter           25.21  25.48
+#      a quarter a reader, n        23.86  24.11                   23.89  24.19
+#      a quarter a reader, f        23.99  24.30                   23.23  22.53
+#    Rule: f / n >= 1.05 or <= 0.95, the place matters; 0.98 to 1.02, it does not; and a line f
+#    counts only if the four readers' pages lie in four different GiB, a line n only within 2 GiB.
+#    The board gave no such pair (in both f lines of 2 MiB pages two readers met in one GiB), so
+#    by the rule this is not decided. What the lines show without it: no difference between near
+#    and far on 2 MiB pages (in the f lines of 4 KiB pages the first reader's pages were 90-94%
+#    contiguous, the others' 99%); and a region of its own for every core reads 5% less than one
+#    stream that four cores take in chunks of 32 KiB, which is how the engine reads.
+#
+# 5. What the server's process holds, from its smaps while it served: the weights are one anonymous
+#    region of 22,529,756 kB, 20,676,608 kB of it resident and every page of those a 2 MiB one (the
+#    engine copies the matrices into memory for which it asks such pages, the 6-bit overlay's
+#    among them). On 4 KiB pages: the copy of the draft block (575,232 kB), the file of the heads'
+#    short codes (81,876 kB) and the working buffers (418,852 + 346,576 + 107,520 kB resident). So
+#    the weights of an answer are already read at the rate of section 3's lines h; of a pass of
+#    164 ms, the draft block and the heads are 14 ms.
+#
+# 6. The dense rows in 5 bits instead of 6 (an overlay made like the 6-bit one, its codes chosen
+#    on calibration text; on the two texts of 12k tokens of the README it had added 0.0103 and
+#    0.0080 to the KL divergence, where the 6-bit one adds nothing that could be measured). The
+#    server's engine and keys, only the overlay changed; the speed in the order 6, 5, 6 bits:
+#      12 short questions, tok/s                        6 bits 15.26 and 14.73    5 bits 16.28
+#      an answer about three documents, s               22.5                      21.9
+#      38 questions about documents, each answer marked
+#        1, 0.5 or 0 by two readers who did not know
+#        which overlay had written it; sums of four
+#        runs of 6 bits and of the one of 5             34.5-35.0 and 32.0-32.5   35.5 and 33.0
+#    Rule: taken further if 3% faster and no worse than the worst run of 6 bits by both readers'
+#    marks. Taken further, to the checks that a new build of the server has to pass:
+#      20 tasks of several steps with tools             20 of 20, three times     18 of 20
+#      ten problems with a computed answer, four
+#        runs each, answered at once                    28 of 40 right            32 of 40
+#        and after reasoning, two runs each             20 of 20                  17 of 20
+#      answers that left out a word which the system
+#        message demands at the start of every answer   none                      one
+#      tok/s over the 60 answers to the ten problems    16.77                     17.16  (+2.3%; the
+#        5-bit run had the board to itself, the 6-bit one had not)
+#    Not taken, and the server keeps the 6-bit overlay: the model follows what it is told less
+#    well. The marks of answers to questions about documents did not show this.
